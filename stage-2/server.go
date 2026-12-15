@@ -60,6 +60,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			writeJSON(w, http.StatusOK, []byte(`{"status":"ok"}`))
 			return
+		case "dashboard":
+			if r.Method != http.MethodGet {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			s.handleGetDashboard(w, r)
+			return
 		case "tokens":
 			if r.Method != http.MethodPost {
 				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
