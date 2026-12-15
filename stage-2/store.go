@@ -1438,6 +1438,15 @@ func validateImportedEventIdempotency(sim *State, ev Event, originStage1 bool) e
 					Version:      u.Version,
 				}
 			}
+			expectedS1 := sim.computeStage1Plan(p.Day, p.Slots)
+			if len(s1Ups) != len(expectedS1) {
+				return errors.New("stage 1 plan_created upgrades do not match accepted stage 1 planner")
+			}
+			for i := range s1Ups {
+				if s1Ups[i] != expectedS1[i] {
+					return errors.New("stage 1 plan_created upgrades do not match accepted stage 1 planner")
+				}
+			}
 			return checkResp(struct {
 				Plan Stage1Plan `json:"plan"`
 			}{

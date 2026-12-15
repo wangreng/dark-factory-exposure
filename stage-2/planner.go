@@ -461,3 +461,200 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 	})
 	return upgrades
 }
+
+// computeStage1Plan reproduces the exact accepted Stage 1 (rev 0198065) deterministic planner
+// so Stage 2 POST /_test/import strictly verifies imported Stage 1 plan_created events.
+func (s *State) computeStage1Plan(day Day, slots int) []Stage1Upgrade {
+	if slots == 0 {
+		return []Stage1Upgrade{}
+	}
+	dow := day.Mod7()
+
+	type s1Key struct {
+		depID string
+		pkg   string
+	}
+
+	inWindowCache := make(map[string]bool, len(s.Deployments))
+	deltaCache := make(map[string]int64, len(s.Deployments))
+	openByDP := make(map[s1Key][]*Exposure)
+
+	for _, exp := range s.Exposures {
+		inWin, checked := inWindowCache[exp.DeploymentID]
+		if !checked {
+			dep := s.Deployments[exp.DeploymentID]
+			var winSet [7]bool
+			for _, w := range dep.Windows {
+				winSet[w] = true
+			}
+			inWin = winSet[dow]
+			inWindowCache[exp.DeploymentID] = inWin
+			if inWin {
+				delta := int64(7)
+				for k := int64(1); k <= 7; k++ {
+					if winSet[(dow+int(k))%7] {
+						delta = k
+						break
+					}
+				}
+				deltaCache[exp.DeploymentID] = delta
+			}
+		}
+		if !inWin {
+			continue
+		}
+		k := s1Key{depID: exp.DeploymentID, pkg: exp.Package}
+		openByDP[k] = append(openByDP[k], exp)
+	}
+
+	if len(openByDP) == 0 {
+		return []Stage1Upgrade{}
+	}
+
+	projectedLoss := func(crit int, adv *Advisory, fixBy Day, delta int64) int64 {
+		var expMult int64
+		if adv.ExploitedDay != nil && adv.ExploitedDay.Cmp(day) <= 0 {
+			expMult = 10000
+		} else {
+			expMult = int64(1000 + 3*adv.Likelihood)
+		}
+		base := int64(crit) * int64(adv.Severity) * expMult
+		var total int64
+		for k := int64(0); k < delta; k++ {
+			t := day.AddInt64(k)
+			if t.Cmp(fixBy) > 0 {
+				total += base * 5
+			} else {
+				total += base
+			}
+		}
+		return total
+	}
+
+	type dpCandidate struct {
+		depID     string
+		pkg       string
+		targetVer string
+		netScore  int64
+		todayNetW int64
+	}
+
+	candidates := make([]dpCandidate, 0, len(openByDP))
+
+	for dp, openExps := range openByDP {
+		dep := s.Deployments[dp.depID]
+		pk := PkgKey{Ecosystem: EcoPlain, Package: dp.pkg}
+		curVer, installed := dep.Packages[pk]
+		if !installed {
+			continue
+		}
+		relList := s.ReleaseList[pk]
+		if len(relList) == 0 {
+			continue
+		}
+
+		openAdvSet := make(map[string]bool, len(openExps))
+		for _, e := range openExps {
+			openAdvSet[e.AdvisoryID] = true
+		}
+
+		allPkgAdvs := s.AdvisoriesByPkg[pk]
+		delta := deltaCache[dp.depID]
+
+		hasBest := false
+		var best verEval
+
+		for _, relRec := range relList {
+			if relRec.Version.Compare(curVer) <= 0 {
+				continue
+			}
+
+			var closedCount int
+			var closedScore int64
+			var closedTodayW int64
+			for _, e := range openExps {
+				adv := s.Advisories[e.AdvisoryID]
+				if !adv.Matches(relRec.Version) {
+					closedCount++
+					closedScore += projectedLoss(dep.Criticality, adv, e.FixBy, delta)
+					closedTodayW += s.exposureWeightOnDay(e, day)
+				}
+			}
+			if closedCount == 0 {
+				continue
+			}
+
+			var newlyOpened int
+			var openedScore int64
+			var openedTodayW int64
+			for _, adv := range allPkgAdvs {
+				if openAdvSet[adv.AdvisoryID] {
+					continue
+				}
+				if adv.Matches(relRec.Version) {
+					newlyOpened++
+					newFixBy := day.AddInt64(slaDays(adv.Severity))
+					openedScore += projectedLoss(dep.Criticality, adv, newFixBy, delta)
+					w := int64(dep.Criticality) * int64(adv.Severity)
+					if adv.ExploitedDay != nil && adv.ExploitedDay.Cmp(day) <= 0 {
+						w *= 10
+					}
+					if day.Cmp(newFixBy) > 0 {
+						w *= 5
+					}
+					openedTodayW += w
+				}
+			}
+
+			ev := verEval{
+				relRec:      relRec,
+				netScore:    closedScore - openedScore,
+				todayNetW:   closedTodayW - openedTodayW,
+				newlyOpened: newlyOpened,
+				closedCount: closedCount,
+			}
+
+			if !hasBest || isBetterVersion(ev, best) {
+				best = ev
+				hasBest = true
+			}
+		}
+
+		if hasBest {
+			candidates = append(candidates, dpCandidate{
+				depID:     dp.depID,
+				pkg:       dp.pkg,
+				targetVer: best.relRec.Raw,
+				netScore:  best.netScore,
+				todayNetW: best.todayNetW,
+			})
+		}
+	}
+
+	sort.Slice(candidates, func(i, j int) bool {
+		if candidates[i].netScore != candidates[j].netScore {
+			return candidates[i].netScore > candidates[j].netScore
+		}
+		if candidates[i].todayNetW != candidates[j].todayNetW {
+			return candidates[i].todayNetW > candidates[j].todayNetW
+		}
+		if candidates[i].depID != candidates[j].depID {
+			return candidates[i].depID < candidates[j].depID
+		}
+		return candidates[i].pkg < candidates[j].pkg
+	})
+
+	n := slots
+	if len(candidates) < n {
+		n = len(candidates)
+	}
+	upgrades := make([]Stage1Upgrade, 0, n)
+	for i := 0; i < n; i++ {
+		upgrades = append(upgrades, Stage1Upgrade{
+			DeploymentID: candidates[i].depID,
+			Package:      candidates[i].pkg,
+			Version:      candidates[i].targetVer,
+		})
+	}
+	return upgrades
+}

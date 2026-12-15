@@ -564,3 +564,147 @@ func TestStage1UpgradeImportAndReExport(t *testing.T) {
 		t.Fatalf("s2-f1 replay mismatch after re-import")
 	}
 }
+
+func TestStage1CorruptedPlanRejected(t *testing.T) {
+	// Exact repro from review-3-d1f502d.md:
+	// Accepted Stage 1 (0198065) chooses 3.0.0 over 2.0.0 when both cleanly fix A.
+	// Changing BOTH plan_created.upgrades[0].version and idempotency.response_json.plan.upgrades[0].version
+	// from "3.0.0" to "2.0.0" must be rejected with 422 leaving destination state untouched.
+	validPlanResp := `{"plan":{"day":0,"slots":1,"upgrades":[{"deployment_id":"d","package":"a","version":"3.0.0"}]}}`
+	validS1Doc := `{
+		"schema": "exposure-stage-1-v1",
+		"events": [
+			{
+				"type": "reset",
+				"reset": {
+					"teams": [{"team_id": "t", "token": "tt"}],
+					"deployments": [{"deployment_id": "d", "team_id": "t", "criticality": 3, "windows": [0]}],
+					"feed_token": "f", "scanner_token": "s", "ops_token": "o"
+				}
+			},
+			{
+				"type": "release_published",
+				"release_published": {"package": "a", "version": "1.0.0", "day": 0},
+				"idempotency": {
+					"caller_id": "feed", "key": "r1", "path": "/releases",
+					"canonical_body": "{\"day\":0,\"package\":\"a\",\"version\":\"1.0.0\"}",
+					"status": 201, "response_json": {"release":{"package":"a","version":"1.0.0","day":0}}
+				}
+			},
+			{
+				"type": "release_published",
+				"release_published": {"package": "a", "version": "2.0.0", "day": 0},
+				"idempotency": {
+					"caller_id": "feed", "key": "r2", "path": "/releases",
+					"canonical_body": "{\"day\":0,\"package\":\"a\",\"version\":\"2.0.0\"}",
+					"status": 201, "response_json": {"release":{"package":"a","version":"2.0.0","day":0}}
+				}
+			},
+			{
+				"type": "release_published",
+				"release_published": {"package": "a", "version": "3.0.0", "day": 0},
+				"idempotency": {
+					"caller_id": "feed", "key": "r3", "path": "/releases",
+					"canonical_body": "{\"day\":0,\"package\":\"a\",\"version\":\"3.0.0\"}",
+					"status": 201, "response_json": {"release":{"package":"a","version":"3.0.0","day":0}}
+				}
+			},
+			{
+				"type": "scan_reported",
+				"scan_reported": {"deployment_id": "d", "day": 0, "packages": [{"package": "a", "version": "1.0.0"}]},
+				"idempotency": {
+					"caller_id": "scanner", "key": "sc1", "path": "/deployments/d/scans",
+					"canonical_body": "{\"day\":0,\"packages\":[{\"package\":\"a\",\"version\":\"1.0.0\"}]}",
+					"status": 200, "response_json": {"deployment":{"deployment_id":"d","team_id":"t","criticality":3,"windows":[0],"packages":[{"package":"a","version":"1.0.0"}],"last_scan_day":0}}
+				}
+			},
+			{
+				"type": "advisory_published",
+				"advisory_published": {
+					"advisory_id": "A", "package": "a",
+					"ranges": [{"introduced": null, "fixed": "2.0.0"}],
+					"severity": 90, "likelihood": 0, "day": 0
+				},
+				"idempotency": {
+					"caller_id": "feed", "key": "adv1", "path": "/advisories",
+					"canonical_body": "{\"advisory_id\":\"A\",\"day\":0,\"likelihood\":0,\"package\":\"a\",\"ranges\":[{\"fixed\":\"2.0.0\",\"introduced\":null}],\"severity\":90}",
+					"status": 201, "response_json": {"advisory":{"advisory_id":"A","package":"a","ranges":[{"introduced":null,"fixed":"2.0.0"}],"severity":90,"likelihood":0,"published_day":0,"exploited_day":null}}
+				}
+			},
+			{
+				"type": "plan_created",
+				"plan_created": {"day": 0, "slots": 1, "upgrades": [{"deployment_id": "d", "package": "a", "version": "3.0.0"}]},
+				"idempotency": {
+					"caller_id": "ops", "key": "plan", "path": "/plans",
+					"canonical_body": "{\"day\":0,\"slots\":1}",
+					"status": 201, "response_json": ` + validPlanResp + `
+				}
+			}
+		]
+	}`
+
+	env := newTestEnv(t)
+	env.defaultReset()
+	resp, b := env.req("POST", "/releases", env.feed, "pre-rel", `{"package":"keep","version":"1.0.0","day":5}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+
+	// Alter BOTH plan_created.upgrades[0].version and response_json.plan.upgrades[0].version from 3.0.0 -> 2.0.0
+	corruptPlanDoc := strings.Replace(validS1Doc,
+		`"upgrades": [{"deployment_id": "d", "package": "a", "version": "3.0.0"}]`,
+		`"upgrades": [{"deployment_id": "d", "package": "a", "version": "2.0.0"}]`, 1)
+	corruptPlanDoc = strings.Replace(corruptPlanDoc,
+		`"upgrades":[{"deployment_id":"d","package":"a","version":"3.0.0"}]`,
+		`"upgrades":[{"deployment_id":"d","package":"a","version":"2.0.0"}]`, 1)
+
+	resp, b = env.req("POST", "/_test/import", "", "", corruptPlanDoc)
+	env.mustErrorCode(resp, b, http.StatusUnprocessableEntity, "validation_failed")
+
+	// Destination state must remain completely untouched (day still 5 with original ops token!)
+	resp, b = env.req("GET", "/summary", env.ops, "", "")
+	env.mustStatus(resp, b, http.StatusOK)
+	if !strings.Contains(string(b), `"day":5`) {
+		t.Fatalf("destination state changed after rejected stage-1 plan import: %s", string(b))
+	}
+
+	// Valid unmodified Stage 1 export imports cleanly and preserves exact 3.0.0 retry across restart & Stage 2 re-export/re-import!
+	resp, b = env.req("POST", "/_test/import", "", "", validS1Doc)
+	env.mustStatus(resp, b, http.StatusNoContent)
+
+	resp, retryBody := env.req("POST", "/plans", "o", "plan", `{"day":0,"slots":1}`)
+	env.mustStatus(resp, retryBody, http.StatusCreated)
+	if string(retryBody) != validPlanResp {
+		t.Fatalf("stage-1 plan retry mismatch:\ngot:  %s\nwant: %s", string(retryBody), validPlanResp)
+	}
+
+	env.restart()
+	resp, retryBody = env.req("POST", "/plans", "o", "plan", `{"day":0,"slots":1}`)
+	env.mustStatus(resp, retryBody, http.StatusCreated)
+	if string(retryBody) != validPlanResp {
+		t.Fatalf("stage-1 plan retry mismatch after restart:\ngot:  %s\nwant: %s", string(retryBody), validPlanResp)
+	}
+
+	resp, s2Export := env.req("GET", "/_test/export", "", "", "")
+	env.mustStatus(resp, s2Export, http.StatusOK)
+
+	// Tampering with the origin_stage=1 plan inside a Stage 2 re-export must ALSO be rejected with 422!
+	var doc ExportDocument
+	if err := json.Unmarshal(s2Export, &doc); err != nil {
+		t.Fatalf("unmarshal s2 export: %v", err)
+	}
+	doc.Events[len(doc.Events)-1].PlanCreated.Upgrades[0].Version = "2.0.0"
+	doc.Events[len(doc.Events)-1].Idempotency.ResponseJSON = json.RawMessage(`{"plan":{"day":0,"slots":1,"upgrades":[{"deployment_id":"d","package":"a","version":"2.0.0"}]}}`)
+	tamperedS2, _ := json.Marshal(doc)
+
+	env2 := newTestEnv(t)
+	resp, b = env2.req("POST", "/_test/import", "", "", string(tamperedS2))
+	env2.mustErrorCode(resp, b, http.StatusUnprocessableEntity, "validation_failed")
+
+	// Unmodified Stage 2 re-export imports cleanly and preserves exact Stage 1 plan retry bytes!
+	resp, b = env2.req("POST", "/_test/import", "", "", string(s2Export))
+	env2.mustStatus(resp, b, http.StatusNoContent)
+	resp, retryBody = env2.req("POST", "/plans", "o", "plan", `{"day":0,"slots":1}`)
+	env2.mustStatus(resp, retryBody, http.StatusCreated)
+	if string(retryBody) != validPlanResp {
+		t.Fatalf("stage-1 plan retry mismatch after s2 re-export/re-import:\ngot:  %s\nwant: %s", string(retryBody), validPlanResp)
+	}
+}
