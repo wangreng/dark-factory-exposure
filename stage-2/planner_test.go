@@ -664,3 +664,74 @@ func TestDashboardContractAndNoExternalResources(t *testing.T) {
 	resp, b = env.req("POST", "/dashboard", "", "", "")
 	env.mustErrorCode(resp, b, http.StatusMethodNotAllowed, "method_not_allowed")
 }
+
+func TestStage2NegativeSharedSlotFallbackFillsAll(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Exact repro from review-4-d01f772.md:
+	// 3 deployments (d1, d2, d3) running wren pkg@1.0.0 with old (sev 1) fixed at 2.0.0 and new (sev 100) introduced at 2.0.0.
+	// Requesting slots=2 must account for the single shared slot (wren, pkg, 2.0.0) once and include d1, d2, AND d3
+	// so Rule 4 holds (1 distinct slot used < 2 only because no further exposure-closing upgrade remains).
+	body := `{
+		"teams": [{"team_id": "t", "token": "tt"}],
+		"deployments": [
+			{"deployment_id": "d1", "team_id": "t", "criticality": 1, "windows": [0]},
+			{"deployment_id": "d2", "team_id": "t", "criticality": 1, "windows": [0]},
+			{"deployment_id": "d3", "team_id": "t", "criticality": 1, "windows": [0]}
+		],
+		"feed_token": "f", "scanner_token": "s", "ops_token": "o"
+	}`
+	resp, b := env.req("POST", "/_test/reset", "", "", body)
+	env.mustStatus(resp, b, http.StatusNoContent)
+
+	resp, b = env.req("POST", "/releases", "f", "r1", `{"ecosystem":"wren","package":"pkg","version":"1.0.0","day":0}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+	resp, b = env.req("POST", "/releases", "f", "r2", `{"ecosystem":"wren","package":"pkg","version":"2.0.0","day":0}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+
+	for _, d := range []string{"d1", "d2", "d3"} {
+		resp, b = env.req("POST", "/deployments/"+d+"/scans", "s", "sc-"+d,
+			`{"day":0,"packages":[{"ecosystem":"wren","package":"pkg","version":"1.0.0"}]}`)
+		env.mustStatus(resp, b, http.StatusOK)
+	}
+	resp, b = env.req("POST", "/advisories", "f", "a-old",
+		`{"advisory_id":"old","ecosystem":"wren","package":"pkg","ranges":[{"introduced":null,"fixed":"2.0.0"}],"severity":1,"likelihood":0,"day":0}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+	resp, b = env.req("POST", "/advisories", "f", "a-new",
+		`{"advisory_id":"new","ecosystem":"wren","package":"pkg","ranges":[{"introduced":"2.0.0","fixed":null}],"severity":100,"likelihood":0,"day":0}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+
+	resp, b = env.req("POST", "/plans", "o", "plan-neg-shared", `{"day":0,"slots":2}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+	var pr struct {
+		Plan Plan `json:"plan"`
+	}
+	if err := json.Unmarshal(b, &pr); err != nil {
+		t.Fatalf("unmarshal plan: %v; body=%s", err, string(b))
+	}
+	if len(pr.Plan.Upgrades) != 3 {
+		t.Fatalf("expected all 3 deployments (d1, d2, d3) upgraded on 1 shared slot, got %s", string(b))
+	}
+	gotDeps := map[string]bool{}
+	distinctSlots := map[string]bool{}
+	for _, u := range pr.Plan.Upgrades {
+		if u.Ecosystem != EcoWren || u.Package != "pkg" || u.Version != "2.0.0" {
+			t.Fatalf("unexpected upgrade: %+v", u)
+		}
+		gotDeps[u.DeploymentID] = true
+		distinctSlots[u.Ecosystem+"\x00"+u.Package+"\x00"+u.Version] = true
+	}
+	if !gotDeps["d1"] || !gotDeps["d2"] || !gotDeps["d3"] {
+		t.Fatalf("expected d1, d2, and d3 in upgrades, got %+v", pr.Plan.Upgrades)
+	}
+	if len(distinctSlots) != 1 {
+		t.Fatalf("expected 1 distinct shared slot, got %d", len(distinctSlots))
+	}
+
+	// Verify export -> import round-trip passes strict Rule 3 & Rule 4 verification on this plan!
+	resp, expRaw := env.req("GET", "/_test/export", "", "", "")
+	env.mustStatus(resp, expRaw, http.StatusOK)
+	env2 := newTestEnv(t)
+	resp, b = env2.req("POST", "/_test/import", "", "", string(expRaw))
+	env2.mustStatus(resp, b, http.StatusNoContent)
+}

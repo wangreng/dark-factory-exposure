@@ -411,12 +411,21 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 			return rem[i].dp.pkg < rem[j].dp.pkg
 		})
 
+		// Pass A: spend remaining slots on untaken candidates that require a NEW slot (extraSlot == 1),
+		// choosing highest netScore first so we reach slotsUsed == slots with minimal negative impact.
 		for _, rc := range rem {
 			if slotsUsed >= slots {
 				break
 			}
 			if takenDP[rc.dp] {
 				continue
+			}
+			if rc.dp.eco != EcoPlain {
+				sk := sharedSlotKey{eco: rc.dp.eco, pkg: rc.dp.pkg, canon: rc.best.relRec.Version.Canonical}
+				if chosenShared[sk] {
+					continue // costs 0 slots; defer to Pass B so new-slot candidates fill the slot budget first
+				}
+				chosenShared[sk] = true
 			}
 			slotsUsed++
 			takenDP[rc.dp] = true
@@ -426,26 +435,40 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 				Package:      rc.dp.pkg,
 				Version:      rc.best.relRec.Raw,
 			})
-			// If non-plain and score == 0, bundle any other untaken score == 0 deployments sharing this slot for free.
-			if rc.dp.eco != EcoPlain {
+			// If non-plain and score >= 0, bundle any other untaken score >= 0 deployments sharing this slot for free.
+			if rc.dp.eco != EcoPlain && rc.best.netScore >= 0 {
 				sk := sharedSlotKey{eco: rc.dp.eco, pkg: rc.dp.pkg, canon: rc.best.relRec.Version.Canonical}
-				chosenShared[sk] = true
-				if rc.best.netScore >= 0 {
-					if bkt := sharedBuckets[sk]; bkt != nil {
-						for _, ev := range bkt.evals {
-							if takenDP[ev.dp] || ev.netScore < 0 {
-								continue
-							}
-							takenDP[ev.dp] = true
-							upgrades = append(upgrades, Upgrade{
-								DeploymentID: ev.dp.depID,
-								Ecosystem:    ev.dp.eco,
-								Package:      ev.dp.pkg,
-								Version:      bkt.relRec.Raw,
-							})
+				if bkt := sharedBuckets[sk]; bkt != nil {
+					for _, ev := range bkt.evals {
+						if takenDP[ev.dp] || ev.netScore < 0 {
+							continue
 						}
+						takenDP[ev.dp] = true
+						upgrades = append(upgrades, Upgrade{
+							DeploymentID: ev.dp.depID,
+							Ecosystem:    ev.dp.eco,
+							Package:      ev.dp.pkg,
+							Version:      bkt.relRec.Raw,
+						})
 					}
 				}
+			}
+		}
+
+		// Pass B: if distinct slotsUsed is STILL < slots, cover remaining untaken exposure-closing
+		// deployments whose best version shares an already-chosen slot (0 extra slots) so Rule 4 holds.
+		if slotsUsed < slots {
+			for _, rc := range rem {
+				if takenDP[rc.dp] {
+					continue
+				}
+				takenDP[rc.dp] = true
+				upgrades = append(upgrades, Upgrade{
+					DeploymentID: rc.dp.depID,
+					Ecosystem:    rc.dp.eco,
+					Package:      rc.dp.pkg,
+					Version:      rc.best.relRec.Raw,
+				})
 			}
 		}
 	}
