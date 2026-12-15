@@ -589,3 +589,53 @@ func TestSIGKILLProcessPersistence(t *testing.T) {
 		t.Fatalf("exposure not preserved after SIGKILL: %d %s", code, expBody)
 	}
 }
+
+func TestPlannerLargeDayNoPanic(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Exact Reviewer repro from review-2-2021638.md:
+	// deployment d (criticality 1, windows [0]), day = 9223372036854775807 (mod 7 == 0),
+	// POST /plans must return 201 with upgrade d/a -> 2.0.0 (no panic).
+	resp, b := env.req("POST", "/_test/reset", "", "", `{
+		"teams": [{"team_id": "t", "token": "tt"}],
+		"deployments": [{"deployment_id": "d", "team_id": "t", "criticality": 1, "windows": [0]}],
+		"feed_token": "f", "scanner_token": "s", "ops_token": "o"
+	}`)
+	env.mustStatus(resp, b, http.StatusNoContent)
+
+	const boundaryDay = "9223372036854775807"
+	resp, b = env.req("POST", "/releases", "f", "r1", `{"package":"a","version":"1.0.0","day":`+boundaryDay+`}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+	resp, b = env.req("POST", "/releases", "f", "r2", `{"package":"a","version":"2.0.0","day":`+boundaryDay+`}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+	resp, b = env.req("POST", "/deployments/d/scans", "s", "sc1", `{"day":`+boundaryDay+`,"packages":[{"package":"a","version":"1.0.0"}]}`)
+	env.mustStatus(resp, b, http.StatusOK)
+	resp, b = env.req("POST", "/advisories", "f", "adv1",
+		`{"advisory_id":"A","package":"a","ranges":[{"introduced":null,"fixed":"2.0.0"}],"severity":100,"likelihood":0,"day":`+boundaryDay+`}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+
+	resp, b = env.req("POST", "/plans", "o", "plan-max-i64", `{"day":`+boundaryDay+`,"slots":1}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+	var pr struct {
+		Plan Plan `json:"plan"`
+	}
+	if err := json.Unmarshal(b, &pr); err != nil {
+		t.Fatalf("unmarshal plan: %v; body=%s", err, string(b))
+	}
+	if pr.Plan.Day.String() != boundaryDay || len(pr.Plan.Upgrades) != 1 ||
+		pr.Plan.Upgrades[0].DeploymentID != "d" || pr.Plan.Upgrades[0].Package != "a" || pr.Plan.Upgrades[0].Version != "2.0.0" {
+		t.Fatalf("unexpected plan at %s: %s", boundaryDay, string(b))
+	}
+
+	// Also test a valid day far beyond int64/uint64: 99999999999999999999999999999999995 (mod 7 == 0)
+	beyondDay := "99999999999999999999999999999999995"
+	parsedBeyond, err := ParseDayString(beyondDay)
+	if err != nil || parsedBeyond.Mod7() != 0 {
+		t.Fatalf("expected %s mod 7 == 0, got %v err=%v", beyondDay, parsedBeyond.Mod7(), err)
+	}
+	resp, b = env.req("POST", "/plans", "o", "plan-beyond-i64", `{"day":`+beyondDay+`,"slots":1}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+	if !strings.Contains(string(b), `"day":`+beyondDay) || !strings.Contains(string(b), `"version":"2.0.0"`) {
+		t.Fatalf("unexpected plan beyond int64: %s", string(b))
+	}
+}
