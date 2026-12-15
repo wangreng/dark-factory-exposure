@@ -40,6 +40,10 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 	openByDP := make(map[depPkgKey][]*Exposure)
 
 	for _, exp := range s.Exposures {
+		// Stage 4: Rule 4 and planning exclude open exposures accepted on plan.day.
+		if s.acceptedUntilOnDay(exp.DeploymentID, exp.AdvisoryID, day) != nil {
+			continue
+		}
 		ok, checked := eligibleDep[exp.DeploymentID]
 		if !checked {
 			dep := s.Deployments[exp.DeploymentID]
@@ -78,8 +82,9 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 		return []Upgrade{}
 	}
 
-	// Exact multi-day projected scaled loss over t in [day, day+delta-1] (scale 1000).
-	projectedLoss := func(crit int, adv *Advisory, fixBy Day, delta int64) int64 {
+	// Exact multi-day projected scaled loss over t in [day, day+delta-1] (scale 1000),
+	// accounting for per-day accepted risk (weight 0 on accepted days).
+	projectedLoss := func(depID string, crit int, adv *Advisory, fixBy Day, delta int64) int64 {
 		var expMult int64
 		if adv.ExploitedDay != nil && adv.ExploitedDay.Cmp(day) <= 0 {
 			expMult = 10000
@@ -90,6 +95,9 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 		var total int64
 		for k := int64(0); k < delta; k++ {
 			t := day.AddInt64(k)
+			if s.acceptedUntilOnDay(depID, adv.AdvisoryID, t) != nil {
+				continue
+			}
 			if t.Cmp(fixBy) > 0 {
 				total += base * 5
 			} else {
@@ -115,18 +123,17 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 		}
 		dp := depPkgKey{depID: dep.DeploymentID, eco: eco, pkg: pkg}
 		openExps := openByDP[dp]
-		openAdvSet := make(map[string]bool, len(openExps))
 		delta := deltaCache[dep.DeploymentID]
 
 		var closedCount int
 		var closedScore int64
 		var closedTodayW int64
 		for _, e := range openExps {
-			openAdvSet[e.AdvisoryID] = true
 			adv := s.Advisories[e.AdvisoryID]
 			if !adv.Matches(relRec.Version) {
 				closedCount++
-				closedScore += projectedLoss(dep.Criticality, adv, e.FixBy, delta)
+				fixBy := s.exposureFixBy(e)
+				closedScore += projectedLoss(dep.DeploymentID, dep.Criticality, adv, fixBy, delta)
 				closedTodayW += s.exposureWeightOnDay(e, day)
 			}
 		}
@@ -136,21 +143,26 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 		var openedScore int64
 		var openedTodayW int64
 		for _, adv := range s.AdvisoriesByPkg[pk] {
-			if openAdvSet[adv.AdvisoryID] {
+			if adv.WithdrawnDay != nil {
+				continue
+			}
+			if _, alreadyOpen := s.Exposures[ExposureKey{DeploymentID: dep.DeploymentID, AdvisoryID: adv.AdvisoryID}]; alreadyOpen {
 				continue
 			}
 			if adv.Matches(relRec.Version) {
 				newlyOpened++
 				newFixBy := day.AddInt64(slaDays(adv.Severity))
-				openedScore += projectedLoss(dep.Criticality, adv, newFixBy, delta)
-				w := int64(dep.Criticality) * int64(adv.Severity)
-				if adv.ExploitedDay != nil && adv.ExploitedDay.Cmp(day) <= 0 {
-					w *= 10
+				openedScore += projectedLoss(dep.DeploymentID, dep.Criticality, adv, newFixBy, delta)
+				if s.acceptedUntilOnDay(dep.DeploymentID, adv.AdvisoryID, day) == nil {
+					w := int64(dep.Criticality) * int64(adv.Severity)
+					if adv.ExploitedDay != nil && adv.ExploitedDay.Cmp(day) <= 0 {
+						w *= 10
+					}
+					if day.Cmp(newFixBy) > 0 {
+						w *= 5
+					}
+					openedTodayW += w
 				}
-				if day.Cmp(newFixBy) > 0 {
-					w *= 5
-				}
-				openedTodayW += w
 			}
 		}
 

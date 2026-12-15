@@ -322,12 +322,14 @@ func (s *Server) handleTestExport(w http.ResponseWriter, r *http.Request) {
 	events := make([]Event, len(s.store.state.EpochEvents))
 	copy(events, s.store.state.EpochEvents)
 	minAsOf := s.store.state.MinAsOfDay.Clone()
+	minKnown := s.store.state.MinKnownDay.Clone()
 	s.store.mu.RUnlock()
 
 	doc := ExportDocument{
-		Schema:     ExportSchemaStage3,
-		MinAsOfDay: minAsOf,
-		Events:     events,
+		Schema:      ExportSchemaStage4,
+		MinAsOfDay:  minAsOf,
+		MinKnownDay: minKnown,
+		Events:      events,
 	}
 	b, err := json.Marshal(doc)
 	if err != nil {
@@ -357,7 +359,12 @@ func (s *Server) handleTestImport(w http.ResponseWriter, r *http.Request) {
 	s.store.mu.Lock()
 	defer s.store.mu.Unlock()
 
-	ev := Event{Type: "import", MinAsOfDay: newState.MinAsOfDay.Ptr(), Import: events}
+	ev := Event{
+		Type:        "import",
+		MinAsOfDay:  newState.MinAsOfDay.Ptr(),
+		MinKnownDay: newState.MinKnownDay.Ptr(),
+		Import:      events,
+	}
 	if err := s.store.appendEventLocked(ev); err != nil {
 		writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist import")
 		return

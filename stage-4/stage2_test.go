@@ -539,8 +539,8 @@ func TestStage1UpgradeImportAndReExport(t *testing.T) {
 	// 5. Re-export from Stage 2 and re-import into a brand-new Stage 2 server!
 	resp, s2Export := env.req("GET", "/_test/export", "", "", "")
 	env.mustStatus(resp, s2Export, http.StatusOK)
-	if !strings.Contains(string(s2Export), `"schema":"exposure-stage-3-v1"`) {
-		t.Fatalf("expected exposure-stage-3-v1 schema, got %s", string(s2Export))
+	if !strings.Contains(string(s2Export), `"schema":"exposure-stage-4-v1"`) {
+		t.Fatalf("expected exposure-stage-4-v1 schema, got %s", string(s2Export))
 	}
 
 	env2 := newTestEnv(t)

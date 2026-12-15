@@ -432,8 +432,8 @@ func TestStage3ImportFromStage2AndMinAsOfDay(t *testing.T) {
 	// Export Stage 3 -> verify tampering min_as_of_day fails 422, valid export re-imports cleanly into fresh Stage 3!
 	resp, s3Export := env.req("GET", "/_test/export", "", "", "")
 	env.mustStatus(resp, s3Export, http.StatusOK)
-	if !strings.Contains(string(s3Export), `"schema":"exposure-stage-3-v1"`) || !strings.Contains(string(s3Export), `"min_as_of_day":7`) {
-		t.Fatalf("unexpected Stage 3 export header: %s", string(s3Export))
+	if !strings.Contains(string(s3Export), `"schema":"exposure-stage-4-v1"`) || !strings.Contains(string(s3Export), `"min_as_of_day":7`) || !strings.Contains(string(s3Export), `"min_known_day":7`) {
+		t.Fatalf("unexpected Stage 4 export header: %s", string(s3Export))
 	}
 
 	tamperedMin := strings.Replace(string(s3Export), `"min_as_of_day":7`, `"min_as_of_day":0`, 1)

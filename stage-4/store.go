@@ -130,9 +130,10 @@ type Event struct {
 }
 
 type ExportDocument struct {
-	Schema     string  `json:"schema"`
-	MinAsOfDay Day     `json:"min_as_of_day"`
-	Events     []Event `json:"events"`
+	Schema      string  `json:"schema"`
+	MinAsOfDay  Day     `json:"min_as_of_day"`
+	MinKnownDay Day     `json:"min_known_day"`
+	Events      []Event `json:"events"`
 }
 
 // State holds the derived in-memory state for the current epoch.
@@ -1798,7 +1799,7 @@ func (st *Store) appendEventLocked(ev Event) error {
 	return st.logFile.Sync()
 }
 
-// Strict validation of imported JSON documents (exposure-stage-1-v1, exposure-stage-2-v1, exposure-stage-3-v1).
+// Strict validation of imported JSON documents (exposure-stage-1-v1 .. exposure-stage-4-v1).
 
 func parseAndValidateImport(v *jval) ([]Event, *State, error) {
 	if v == nil || v.kind != jObject {
@@ -1812,6 +1813,8 @@ func parseAndValidateImport(v *jval) ([]Event, *State, error) {
 	var docStage int
 	var hasMinAsOf bool
 	var declaredMinAsOf Day
+	var hasMinKnown bool
+	var declaredMinKnown Day
 
 	switch schema {
 	case ExportSchemaStage1:
@@ -1835,6 +1838,22 @@ func parseAndValidateImport(v *jval) ([]Event, *State, error) {
 			return nil, nil, err
 		}
 		hasMinAsOf = true
+	case ExportSchemaStage4:
+		docStage = 4
+		obj, err := requireObject(v, map[string]bool{"schema": true, "min_as_of_day": true, "min_known_day": true, "events": true})
+		if err != nil {
+			return nil, nil, err
+		}
+		declaredMinAsOf, err = requireDay(obj, "min_as_of_day")
+		if err != nil {
+			return nil, nil, err
+		}
+		declaredMinKnown, err = requireDay(obj, "min_known_day")
+		if err != nil {
+			return nil, nil, err
+		}
+		hasMinAsOf = true
+		hasMinKnown = true
 	default:
 		return nil, nil, errors.New("unsupported export schema")
 	}
@@ -1846,9 +1865,10 @@ func parseAndValidateImport(v *jval) ([]Event, *State, error) {
 
 	events := make([]Event, 0, len(rawEvents))
 	sim := newEmptyState()
-	// Track monotonic origin stage order across non-reset events: 1 -> 2 -> 3 (native Stage 3 stored as OriginStage=0).
+	// Track monotonic origin stage order across non-reset events: 1 -> 2 -> 3 -> 4 (native Stage 4 stored as OriginStage=0).
 	maxEffStage := 0
-	prefixHighestDay := DayZero()
+	prefixS12HighestDay := DayZero()
+	prefixS123HighestDay := DayZero()
 
 	for i, re := range rawEvents {
 		ev, err := parseImportEvent(re, docStage)
@@ -1887,15 +1907,40 @@ func parseAndValidateImport(v *jval) ([]Event, *State, error) {
 				case 2:
 					effStage = 2
 				case 0:
+					ev.OriginStage = 3
 					effStage = 3
 				default:
 					return nil, nil, errors.New("invalid origin_stage in stage 3 document")
+				}
+			case 4:
+				switch ev.OriginStage {
+				case 1:
+					effStage = 1
+				case 2:
+					effStage = 2
+				case 3:
+					effStage = 3
+				case 0:
+					effStage = 4
+				default:
+					return nil, nil, errors.New("invalid origin_stage in stage 4 document")
 				}
 			}
 			if effStage < maxEffStage {
 				return nil, nil, fmt.Errorf("event[%d]: origin_stage %d cannot follow stage %d event", i, effStage, maxEffStage)
 			}
+			if effStage == 4 && maxEffStage < 4 {
+				// Enforce imported Stage 1/2/3 min_known_day / min_scan_day before replaying Stage 4 events.
+				sim.MinKnownDay = prefixS123HighestDay.Clone()
+			}
 			maxEffStage = effStage
+
+			// Stages 1..3 did not allow late scans (day < HighestAcceptedDay).
+			if effStage <= 3 && ev.Type == "scan_reported" && ev.ScanReported != nil {
+				if ev.ScanReported.Day.Cmp(sim.HighestAcceptedDay) < 0 {
+					return nil, nil, fmt.Errorf("event[%d]: late scan not allowed in stage %d", i, effStage)
+				}
+			}
 
 			if err := validateImportedEventIdempotency(sim, ev, effStage); err != nil {
 				return nil, nil, fmt.Errorf("event[%d] idempotency: %w", i, err)
@@ -1905,20 +1950,35 @@ func parseAndValidateImport(v *jval) ([]Event, *State, error) {
 		if err := sim.applyEvent(ev, true); err != nil {
 			return nil, nil, fmt.Errorf("event[%d] replay: %w", i, err)
 		}
-		if ev.Type != "reset" && (ev.OriginStage == 1 || ev.OriginStage == 2) {
-			prefixHighestDay = sim.HighestAcceptedDay.Clone()
+		if ev.Type != "reset" {
+			if ev.OriginStage == 1 || ev.OriginStage == 2 {
+				prefixS12HighestDay = sim.HighestAcceptedDay.Clone()
+			}
+			if ev.OriginStage == 1 || ev.OriginStage == 2 || ev.OriginStage == 3 {
+				prefixS123HighestDay = sim.HighestAcceptedDay.Clone()
+			}
 		}
 		events = append(events, ev)
 	}
 
 	if hasMinAsOf {
-		if !declaredMinAsOf.Equal(prefixHighestDay) {
-			return nil, nil, fmt.Errorf("min_as_of_day %s does not match expected %s", declaredMinAsOf, prefixHighestDay)
+		if !declaredMinAsOf.Equal(prefixS12HighestDay) {
+			return nil, nil, fmt.Errorf("min_as_of_day %s does not match expected %s", declaredMinAsOf, prefixS12HighestDay)
 		}
 		sim.MinAsOfDay = declaredMinAsOf.Clone()
 	} else {
 		// Upgrade from Stage 1 or Stage 2: as_of must be at least the imported highest accepted day.
 		sim.MinAsOfDay = sim.HighestAcceptedDay.Clone()
+	}
+
+	if hasMinKnown {
+		if !declaredMinKnown.Equal(prefixS123HighestDay) {
+			return nil, nil, fmt.Errorf("min_known_day %s does not match expected %s", declaredMinKnown, prefixS123HighestDay)
+		}
+		sim.MinKnownDay = declaredMinKnown.Clone()
+	} else {
+		// Upgrade from Stage 1, 2, or 3: known and scans must be at least the imported highest accepted day.
+		sim.MinKnownDay = sim.HighestAcceptedDay.Clone()
 	}
 
 	return events, sim, nil
@@ -2157,7 +2217,7 @@ func validateImportedEventIdempotency(sim *State, ev Event, effStage int) error 
 				},
 			})
 		}
-		if effStage == 2 {
+		if effStage == 2 || effStage == 3 {
 			return checkResp(struct {
 				Advisory Stage23AdvisoryView `json:"advisory"`
 			}{
@@ -2188,6 +2248,72 @@ func validateImportedEventIdempotency(sim *State, ev Event, effStage int) error 
 			},
 		})
 
+	case "advisory_amended":
+		if effStage < 4 {
+			return errors.New("advisory_amended not valid before stage 4")
+		}
+		p := ev.AdvisoryAmended
+		if rec.CallerID != "feed" || rec.Path != "/advisories/"+p.AdvisoryID+"/amendments" || rec.Status != http.StatusOK {
+			return errors.New("inconsistent advisory_amended idempotency metadata")
+		}
+		adv, ok := sim.Advisories[p.AdvisoryID]
+		if !ok {
+			return errors.New("advisory_amended references unknown advisory")
+		}
+		if adv.WithdrawnDay != nil {
+			return errors.New("advisory_amended references withdrawn advisory")
+		}
+		req, err := parseAmendmentRequest(bodyVal, adv.Ecosystem)
+		if err != nil || !req.Day.Equal(p.Day) {
+			return errors.New("advisory_amended canonical_body mismatch")
+		}
+		if (len(req.Ranges) == 0) != (len(p.Ranges) == 0) || !rangesEqual(req.Ranges, p.Ranges) {
+			return errors.New("advisory_amended ranges mismatch")
+		}
+		if (req.Severity == nil) != (p.Severity == nil) || (req.Severity != nil && *req.Severity != *p.Severity) {
+			return errors.New("advisory_amended severity mismatch")
+		}
+		view := sim.advisoryView(adv)
+		if len(req.Ranges) > 0 {
+			rngs := make([]Range, len(req.Ranges))
+			for i, rr := range req.Ranges {
+				rngs[i] = rr.Clone()
+			}
+			view.Ranges = rngs
+		}
+		if req.Severity != nil {
+			view.Severity = *req.Severity
+		}
+		view.AmendedDay = p.Day.Ptr()
+		return checkResp(struct {
+			Advisory AdvisoryView `json:"advisory"`
+		}{Advisory: view})
+
+	case "advisory_withdrawn":
+		if effStage < 4 {
+			return errors.New("advisory_withdrawn not valid before stage 4")
+		}
+		p := ev.AdvisoryWithdrawn
+		if rec.CallerID != "feed" || rec.Path != "/advisories/"+p.AdvisoryID+"/withdrawal" || rec.Status != http.StatusOK {
+			return errors.New("inconsistent advisory_withdrawn idempotency metadata")
+		}
+		adv, ok := sim.Advisories[p.AdvisoryID]
+		if !ok {
+			return errors.New("advisory_withdrawn references unknown advisory")
+		}
+		if adv.WithdrawnDay != nil {
+			return errors.New("advisory_withdrawn references already withdrawn advisory")
+		}
+		req, err := parseWithdrawalRequest(bodyVal)
+		if err != nil || !req.Day.Equal(p.Day) {
+			return errors.New("advisory_withdrawn canonical_body mismatch")
+		}
+		view := sim.advisoryView(adv)
+		view.WithdrawnDay = p.Day.Ptr()
+		return checkResp(struct {
+			Advisory AdvisoryView `json:"advisory"`
+		}{Advisory: view})
+
 	case "advisory_exploited":
 		p := ev.AdvisoryExploited
 		if rec.CallerID != "feed" || rec.Path != "/advisories/"+p.AdvisoryID+"/exploited" || rec.Status != http.StatusOK {
@@ -2197,29 +2323,70 @@ func validateImportedEventIdempotency(sim *State, ev Event, effStage int) error 
 		if err != nil || !req.Day.Equal(p.Day) {
 			return errors.New("advisory_exploited canonical_body mismatch")
 		}
+		if (req.Since == nil) != (p.Since == nil) || (req.Since != nil && !req.Since.Equal(*p.Since)) {
+			return errors.New("advisory_exploited since mismatch")
+		}
 		adv, ok := sim.Advisories[p.AdvisoryID]
 		if !ok {
 			return errors.New("advisory_exploited references unknown advisory")
 		}
+		effDay := p.Day
+		if p.Since != nil {
+			effDay = *p.Since
+		}
 		if effStage == 1 {
 			view := sim.stage1AdvisoryView(adv)
-			view.ExploitedDay = p.Day.Ptr()
+			view.ExploitedDay = effDay.Ptr()
 			return checkResp(struct {
 				Advisory Stage1AdvisoryView `json:"advisory"`
 			}{Advisory: view})
 		}
-		if effStage == 2 {
+		if effStage == 2 || effStage == 3 {
 			view := sim.stage23AdvisoryView(adv)
-			view.ExploitedDay = p.Day.Ptr()
+			view.ExploitedDay = effDay.Ptr()
 			return checkResp(struct {
 				Advisory Stage23AdvisoryView `json:"advisory"`
 			}{Advisory: view})
 		}
 		view := sim.advisoryView(adv)
-		view.ExploitedDay = p.Day.Ptr()
+		view.ExploitedDay = effDay.Ptr()
 		return checkResp(struct {
 			Advisory AdvisoryView `json:"advisory"`
 		}{Advisory: view})
+
+	case "acceptance_created":
+		if effStage < 4 {
+			return errors.New("acceptance_created not valid before stage 4")
+		}
+		p := ev.AcceptanceCreated
+		dep, ok := sim.Deployments[p.DeploymentID]
+		if !ok {
+			return errors.New("acceptance_created references unknown deployment")
+		}
+		if rec.CallerID != "ops" && rec.CallerID != "team:"+dep.TeamID {
+			return errors.New("inconsistent acceptance_created caller_id")
+		}
+		if rec.Path != "/acceptances" || rec.Status != http.StatusCreated {
+			return errors.New("inconsistent acceptance_created idempotency metadata")
+		}
+		if _, exposed := sim.Exposures[ExposureKey{DeploymentID: p.DeploymentID, AdvisoryID: p.AdvisoryID}]; !exposed {
+			return errors.New("acceptance_created references non-open exposure")
+		}
+		req, err := parseAcceptanceRequest(bodyVal)
+		if err != nil || req.DeploymentID != p.DeploymentID || req.AdvisoryID != p.AdvisoryID ||
+			!req.Day.Equal(p.From) || !req.Until.Equal(p.Until) {
+			return errors.New("acceptance_created canonical_body mismatch")
+		}
+		return checkResp(struct {
+			Acceptance Acceptance `json:"acceptance"`
+		}{
+			Acceptance: Acceptance{
+				DeploymentID: p.DeploymentID,
+				AdvisoryID:   p.AdvisoryID,
+				From:         p.From,
+				Until:        p.Until,
+			},
+		})
 
 	case "scan_reported":
 		p := ev.ScanReported
@@ -2270,6 +2437,13 @@ func validateImportedEventIdempotency(sim *State, ev Event, effStage int) error 
 					Packages:     s1Pkgs,
 					LastScanDay:  p.Day.Ptr(),
 				},
+			})
+		}
+		if effStage == 4 && dep.LastScanDay != nil && p.Day.Cmp(*dep.LastScanDay) < 0 {
+			return checkResp(struct {
+				Deployment DeploymentView `json:"deployment"`
+			}{
+				Deployment: sim.deploymentView(dep),
 			})
 		}
 		return checkResp(struct {
@@ -2529,10 +2703,90 @@ func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal *jval, 
 		}
 		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
 			wantStatus, wantCode, wantMsg = http.StatusConflict, "stale_time", errMsgStaleTime
+		} else if effStage >= 4 && adv.WithdrawnDay != nil {
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "withdrawn", errMsgWithdrawn
 		} else if adv.ExploitedDay != nil {
 			wantStatus, wantCode, wantMsg = http.StatusConflict, "already_exploited", errMsgAlreadyExploited
+		} else if effStage >= 4 && req.Since != nil && req.Since.Cmp(adv.PublishedDay) < 0 {
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "before_publication", errMsgBeforePub
 		} else {
 			return errors.New("recorded refusal for /advisories/{id}/exploited would not have been refused")
+		}
+
+	case len(segs) == 3 && segs[0] == "advisories" && segs[2] == "amendments":
+		if effStage < 4 {
+			return errors.New("/advisories/{id}/amendments refusal not valid before stage 4")
+		}
+		if rec.CallerID != "feed" {
+			return errors.New("refusal caller mismatch for /advisories/{id}/amendments")
+		}
+		adv, ok := sim.Advisories[segs[1]]
+		if !ok {
+			return errors.New("refusal references unknown advisory_id in path")
+		}
+		req, err := parseAmendmentRequest(bodyVal, adv.Ecosystem)
+		if err != nil {
+			return err
+		}
+		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "stale_time", errMsgStaleTime
+		} else if adv.WithdrawnDay != nil {
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "withdrawn", errMsgWithdrawn
+		} else {
+			return errors.New("recorded refusal for /advisories/{id}/amendments would not have been refused")
+		}
+
+	case len(segs) == 3 && segs[0] == "advisories" && segs[2] == "withdrawal":
+		if effStage < 4 {
+			return errors.New("/advisories/{id}/withdrawal refusal not valid before stage 4")
+		}
+		if rec.CallerID != "feed" {
+			return errors.New("refusal caller mismatch for /advisories/{id}/withdrawal")
+		}
+		adv, ok := sim.Advisories[segs[1]]
+		if !ok {
+			return errors.New("refusal references unknown advisory_id in path")
+		}
+		req, err := parseWithdrawalRequest(bodyVal)
+		if err != nil {
+			return err
+		}
+		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "stale_time", errMsgStaleTime
+		} else if adv.WithdrawnDay != nil {
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "withdrawn", errMsgWithdrawn
+		} else {
+			return errors.New("recorded refusal for /advisories/{id}/withdrawal would not have been refused")
+		}
+
+	case rec.Path == "/acceptances":
+		if effStage < 4 {
+			return errors.New("/acceptances refusal not valid before stage 4")
+		}
+		var callerTeam string
+		isTeam := false
+		if rec.CallerID == "ops" {
+		} else if strings.HasPrefix(rec.CallerID, "team:") && sim.Teams[rec.CallerID[5:]] {
+			isTeam = true
+			callerTeam = rec.CallerID[5:]
+		} else {
+			return errors.New("refusal caller mismatch for /acceptances")
+		}
+		req, err := parseAcceptanceRequest(bodyVal)
+		if err != nil {
+			return err
+		}
+		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "stale_time", errMsgStaleTime
+		} else {
+			dep, exists := sim.Deployments[req.DeploymentID]
+			if !exists || (isTeam && dep.TeamID != callerTeam) {
+				wantStatus, wantCode, wantMsg = http.StatusNotFound, "not_found", errMsgUnknownDeploy
+			} else if _, exposed := sim.Exposures[ExposureKey{DeploymentID: req.DeploymentID, AdvisoryID: req.AdvisoryID}]; !exposed {
+				wantStatus, wantCode, wantMsg = http.StatusConflict, "not_exposed", errMsgNotExposed
+			} else {
+				return errors.New("recorded refusal for /acceptances would not have been refused")
+			}
 		}
 
 	case len(segs) == 3 && segs[0] == "deployments" && segs[2] == "scans":
@@ -2546,7 +2800,13 @@ func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal *jval, 
 		if err != nil {
 			return err
 		}
-		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
+		isStale := false
+		if effStage >= 4 {
+			isStale = req.Day.AddInt64(14).Cmp(sim.HighestAcceptedDay) < 0 || req.Day.Cmp(sim.MinKnownDay) < 0
+		} else {
+			isStale = req.Day.Cmp(sim.HighestAcceptedDay) < 0
+		}
+		if isStale {
 			wantStatus, wantCode, wantMsg = http.StatusConflict, "stale_time", errMsgStaleTime
 		} else {
 			hasUnknown := false
@@ -2690,6 +2950,9 @@ func parseImportEvent(v *jval, docStage int) (Event, error) {
 			if docStage == 3 && n != 1 && n != 2 {
 				return Event{}, errors.New("origin_stage must be 1 or 2 in stage 3 document")
 			}
+			if docStage == 4 && n != 1 && n != 2 && n != 3 {
+				return Event{}, errors.New("origin_stage must be 1, 2, or 3 in stage 4 document")
+			}
 			originStage = int(n)
 		}
 	}
@@ -2783,7 +3046,7 @@ func parseImportEvent(v *jval, docStage int) (Event, error) {
 			if err != nil {
 				return Event{}, err
 			}
-		case 3:
+		case 3, 4:
 			po, err := requireObject(obj["release_published"], map[string]bool{
 				"ecosystem": true, "package": true, "version": true, "day": true, "requires": true,
 			})
@@ -2953,12 +3216,100 @@ func parseImportEvent(v *jval, docStage int) (Event, error) {
 			Idempotency: idem,
 		}, nil
 
-	case "advisory_exploited":
-		obj, err := requireObject(v, allowedTop("advisory_exploited", "idempotency"))
+	case "advisory_amended":
+		if docStage < 4 {
+			return Event{}, errors.New("advisory_amended not allowed before stage 4 import")
+		}
+		obj, err := requireObject(v, allowedTop("advisory_amended", "idempotency"))
 		if err != nil {
 			return Event{}, err
 		}
-		po, err := requireObject(obj["advisory_exploited"], map[string]bool{"advisory_id": true, "day": true})
+		po, err := requireObject(obj["advisory_amended"], map[string]bool{
+			"advisory_id": true, "day": true, "ranges": true, "severity": true,
+		})
+		if err != nil {
+			return Event{}, err
+		}
+		advID, err := requireID(po, "advisory_id")
+		if err != nil {
+			return Event{}, err
+		}
+		day, err := requireDay(po, "day")
+		if err != nil {
+			return Event{}, err
+		}
+		_, hasRanges := po["ranges"]
+		_, hasSev := po["severity"]
+		if !hasRanges && !hasSev {
+			return Event{}, errors.New("advisory_amended needs ranges or severity")
+		}
+		var ranges []Range
+		if hasRanges {
+			rawRanges, err := requireArray(po, "ranges")
+			if err != nil {
+				return Event{}, err
+			}
+			if len(rawRanges) < 1 || len(rawRanges) > 10 {
+				return Event{}, errors.New("advisory_amended ranges must have 1 to 10 items")
+			}
+			ranges = make([]Range, 0, len(rawRanges))
+			for _, rr := range rawRanges {
+				ro, err := requireObject(rr, map[string]bool{"introduced": true, "fixed": true})
+				if err != nil {
+					return Event{}, err
+				}
+				var introPtr, fixedPtr *string
+				if iv, ok := ro["introduced"]; ok && iv.kind != jNull {
+					if iv.kind != jString {
+						return Event{}, errors.New("introduced must be string or null")
+					}
+					s := iv.str
+					introPtr = &s
+				}
+				if fv, ok := ro["fixed"]; ok && fv.kind != jNull {
+					if fv.kind != jString {
+						return Event{}, errors.New("fixed must be string or null")
+					}
+					s := fv.str
+					fixedPtr = &s
+				}
+				ranges = append(ranges, Range{Introduced: introPtr, Fixed: fixedPtr})
+			}
+		}
+		var sevPtr *int
+		if hasSev {
+			sev, err := requireInt64(po, "severity", 0, 100, true)
+			if err != nil {
+				return Event{}, err
+			}
+			sv := int(sev)
+			sevPtr = &sv
+		}
+		idem, err := parseImportIdempotency(obj["idempotency"])
+		if err != nil {
+			return Event{}, err
+		}
+		return Event{
+			Type:        "advisory_amended",
+			OriginStage: originStage,
+			AdvisoryAmended: &AdvisoryAmendedPayload{
+				AdvisoryID: advID,
+				Day:        day,
+				Ranges:     ranges,
+				Severity:   sevPtr,
+			},
+			Idempotency: idem,
+		}, nil
+
+	case "advisory_withdrawn":
+		if docStage < 4 {
+			return Event{}, errors.New("advisory_withdrawn not allowed before stage 4 import")
+		}
+		obj, err := requireObject(v, allowedTop("advisory_withdrawn", "idempotency"))
+		if err != nil {
+			return Event{}, err
+		}
+		po, err := requireObject(obj["advisory_withdrawn"], map[string]bool{"advisory_id": true, "day": true})
 		if err != nil {
 			return Event{}, err
 		}
@@ -2975,11 +3326,107 @@ func parseImportEvent(v *jval, docStage int) (Event, error) {
 			return Event{}, err
 		}
 		return Event{
+			Type:        "advisory_withdrawn",
+			OriginStage: originStage,
+			AdvisoryWithdrawn: &AdvisoryWithdrawnPayload{
+				AdvisoryID: advID,
+				Day:        day,
+			},
+			Idempotency: idem,
+		}, nil
+
+	case "advisory_exploited":
+		obj, err := requireObject(v, allowedTop("advisory_exploited", "idempotency"))
+		if err != nil {
+			return Event{}, err
+		}
+		allowed := map[string]bool{"advisory_id": true, "day": true}
+		if docStage >= 4 {
+			allowed["since"] = true
+		}
+		po, err := requireObject(obj["advisory_exploited"], allowed)
+		if err != nil {
+			return Event{}, err
+		}
+		advID, err := requireID(po, "advisory_id")
+		if err != nil {
+			return Event{}, err
+		}
+		day, err := requireDay(po, "day")
+		if err != nil {
+			return Event{}, err
+		}
+		var sincePtr *Day
+		if _, hasSince := po["since"]; hasSince {
+			sd, err := requireDay(po, "since")
+			if err != nil {
+				return Event{}, err
+			}
+			if sd.Cmp(day) > 0 {
+				return Event{}, errors.New("since exceeds day in advisory_exploited event")
+			}
+			sincePtr = sd.Ptr()
+		}
+		idem, err := parseImportIdempotency(obj["idempotency"])
+		if err != nil {
+			return Event{}, err
+		}
+		return Event{
 			Type:        "advisory_exploited",
 			OriginStage: originStage,
 			AdvisoryExploited: &AdvisoryExploitedPayload{
 				AdvisoryID: advID,
 				Day:        day,
+				Since:      sincePtr,
+			},
+			Idempotency: idem,
+		}, nil
+
+	case "acceptance_created":
+		if docStage < 4 {
+			return Event{}, errors.New("acceptance_created not allowed before stage 4 import")
+		}
+		obj, err := requireObject(v, allowedTop("acceptance_created", "idempotency"))
+		if err != nil {
+			return Event{}, err
+		}
+		po, err := requireObject(obj["acceptance_created"], map[string]bool{
+			"deployment_id": true, "advisory_id": true, "from": true, "until": true,
+		})
+		if err != nil {
+			return Event{}, err
+		}
+		depID, err := requireID(po, "deployment_id")
+		if err != nil {
+			return Event{}, err
+		}
+		advID, err := requireID(po, "advisory_id")
+		if err != nil {
+			return Event{}, err
+		}
+		from, err := requireDay(po, "from")
+		if err != nil {
+			return Event{}, err
+		}
+		until, err := requireDay(po, "until")
+		if err != nil {
+			return Event{}, err
+		}
+		if until.Cmp(from) < 0 {
+			return Event{}, errors.New("until before from in acceptance_created event")
+		}
+		idem, err := parseImportIdempotency(obj["idempotency"])
+		if err != nil {
+			return Event{}, err
+		}
+		return Event{
+			Type:        "acceptance_created",
+			OriginStage: originStage,
+			AcceptanceCreated: &AcceptancePayload{
+				DeploymentID: depID,
+				AdvisoryID:   advID,
+				From:         from,
+				Until:        until,
 			},
 			Idempotency: idem,
 		}, nil
