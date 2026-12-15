@@ -1,0 +1,16 @@
+[Unit]
+Description=Rooster: fixed-format timing signals for a Band room (non-LLM)
+
+[Service]
+Type=simple
+User=reng
+Environment=HOME=/data/home
+Environment=PATH=/data/home/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=ROOSTER_ROOM=<room-id>
+WorkingDirectory=/data/home/band-work/factory/rooster
+ExecStart=/data/home/band-work/factory/rooster/start.sh
+Restart=always
+RestartSec=30
+
+[Install]
+WantedBy=multi-user.target
