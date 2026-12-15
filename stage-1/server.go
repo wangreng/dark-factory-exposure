@@ -372,7 +372,7 @@ func (s *Server) handlePostTokens(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 6. stale_time
-	if req.Day < s.store.state.HighestAcceptedDay {
+	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
 		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
 		return
 	}
@@ -389,7 +389,7 @@ func (s *Server) handlePostTokens(w http.ResponseWriter, r *http.Request) {
 	type tokenResp struct {
 		Role   string `json:"role,omitempty"`
 		TeamID string `json:"team_id,omitempty"`
-		Day    int64  `json:"day"`
+		Day    Day    `json:"day"`
 	}
 	respBytes, _ := json.Marshal(struct {
 		Token tokenResp `json:"token"`
@@ -472,7 +472,7 @@ func (s *Server) handlePostReleases(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 6. stale_time
-	if req.Day < s.store.state.HighestAcceptedDay {
+	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
 		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
 		return
 	}
@@ -557,7 +557,7 @@ func (s *Server) handlePostAdvisories(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 6. stale_time
-	if req.Day < s.store.state.HighestAcceptedDay {
+	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
 		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
 		return
 	}
@@ -658,7 +658,7 @@ func (s *Server) handlePostAdvisoryExploited(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	// 6. stale_time
-	if req.Day < s.store.state.HighestAcceptedDay {
+	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
 		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
 		return
 	}
@@ -669,8 +669,7 @@ func (s *Server) handlePostAdvisoryExploited(w http.ResponseWriter, r *http.Requ
 	}
 
 	view := s.store.state.advisoryView(adv)
-	d := req.Day
-	view.ExploitedDay = &d
+	view.ExploitedDay = req.Day.Ptr()
 	respBytes, _ := json.Marshal(struct {
 		Advisory AdvisoryView `json:"advisory"`
 	}{Advisory: view})
@@ -749,7 +748,7 @@ func (s *Server) handlePostDeploymentScans(w http.ResponseWriter, r *http.Reques
 		return
 	}
 	// 6. stale_time
-	if req.Day < s.store.state.HighestAcceptedDay {
+	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
 		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
 		return
 	}
@@ -768,14 +767,13 @@ func (s *Server) handlePostDeploymentScans(w http.ResponseWriter, r *http.Reques
 
 	win := make([]int, len(dep.Windows))
 	copy(win, dep.Windows)
-	d := req.Day
 	depView := DeploymentView{
 		DeploymentID: dep.DeploymentID,
 		TeamID:       dep.TeamID,
 		Criticality:  dep.Criticality,
 		Windows:      win,
 		Packages:     installed,
-		LastScanDay:  &d,
+		LastScanDay:  req.Day.Ptr(),
 	}
 	respBytes, _ := json.Marshal(struct {
 		Deployment DeploymentView `json:"deployment"`
@@ -856,7 +854,7 @@ func (s *Server) handlePostDeploymentChanges(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	// 6. stale_time
-	if req.Day < s.store.state.HighestAcceptedDay {
+	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
 		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
 		return
 	}
@@ -945,12 +943,12 @@ func (s *Server) handlePostPlans(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// 6. stale_time
-	if req.Day < s.store.state.HighestAcceptedDay {
+	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
 		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
 		return
 	}
 	// 7. Domain checks
-	if _, exists := s.store.state.Plans[req.Day]; exists {
+	if _, exists := s.store.state.Plans[req.Day.String()]; exists {
 		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_planned", "plan already exists for day")
 		return
 	}
@@ -1145,8 +1143,8 @@ func (s *Server) handleGetExposures(w http.ResponseWriter, r *http.Request) {
 			Version:      exp.Version.String(),
 			OpenedDay:    exp.OpenedDay,
 			FixBy:        exp.FixBy,
-			Exploited:    adv.ExploitedDay != nil && *adv.ExploitedDay <= d,
-			Overdue:      d > exp.FixBy,
+			Exploited:    adv.ExploitedDay != nil && adv.ExploitedDay.Cmp(d) <= 0,
+			Overdue:      d.Cmp(exp.FixBy) > 0,
 		})
 	}
 

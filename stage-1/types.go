@@ -2,12 +2,95 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math/big"
 	"strconv"
 	"strings"
 )
 
 const ExportSchema = "exposure-stage-1-v1"
+
+var bigSeven = big.NewInt(7)
+
+// Day represents an exact arbitrary-precision non-negative integer day.
+type Day struct {
+	n *big.Int
+}
+
+func DayZero() Day {
+	return Day{n: big.NewInt(0)}
+}
+
+func NewDay(v int64) Day {
+	if v < 0 {
+		panic("negative day")
+	}
+	return Day{n: big.NewInt(v)}
+}
+
+func ParseDayString(s string) (Day, error) {
+	if !nonNegIntReg.MatchString(s) {
+		return Day{}, fmt.Errorf("invalid non-negative integer day %q", s)
+	}
+	bi, ok := new(big.Int).SetString(s, 10)
+	if !ok || bi.Sign() < 0 {
+		return Day{}, fmt.Errorf("invalid day %q", s)
+	}
+	return Day{n: bi}, nil
+}
+
+func (d Day) bigInt() *big.Int {
+	if d.n == nil {
+		return big.NewInt(0)
+	}
+	return d.n
+}
+
+func (d Day) Clone() Day {
+	return Day{n: new(big.Int).Set(d.bigInt())}
+}
+
+func (d Day) Ptr() *Day {
+	c := d.Clone()
+	return &c
+}
+
+func (d Day) String() string {
+	return d.bigInt().String()
+}
+
+func (d Day) Cmp(o Day) int {
+	return d.bigInt().Cmp(o.bigInt())
+}
+
+func (d Day) Equal(o Day) bool {
+	return d.Cmp(o) == 0
+}
+
+func (d Day) AddInt64(delta int64) Day {
+	sum := new(big.Int).Add(d.bigInt(), big.NewInt(delta))
+	return Day{n: sum}
+}
+
+func (d Day) Mod7() int {
+	rem := new(big.Int).Mod(d.bigInt(), bigSeven)
+	return int(rem.Int64())
+}
+
+func (d Day) MarshalJSON() ([]byte, error) {
+	return []byte(d.String()), nil
+}
+
+func (d *Day) UnmarshalJSON(b []byte) error {
+	s := strings.TrimSpace(string(b))
+	parsed, err := ParseDayString(s)
+	if err != nil {
+		return errors.New("invalid day JSON value")
+	}
+	*d = parsed
+	return nil
+}
 
 // Version represents a MAJOR.MINOR.PATCH semantic version with 0..999999999 components.
 type Version struct {
@@ -142,7 +225,7 @@ type Deployment struct {
 	Criticality  int
 	Windows      []int
 	Packages     map[string]Version // package -> version
-	LastScanDay  *int64
+	LastScanDay  *Day
 }
 
 type DeploymentView struct {
@@ -151,7 +234,7 @@ type DeploymentView struct {
 	Criticality  int                `json:"criticality"`
 	Windows      []int              `json:"windows"`
 	Packages     []InstalledPackage `json:"packages"`
-	LastScanDay  *int64             `json:"last_scan_day"`
+	LastScanDay  *Day               `json:"last_scan_day"`
 }
 
 type Advisory struct {
@@ -160,8 +243,8 @@ type Advisory struct {
 	Ranges       []Range
 	Severity     int
 	Likelihood   int
-	PublishedDay int64
-	ExploitedDay *int64
+	PublishedDay Day
+	ExploitedDay *Day
 }
 
 func (a *Advisory) Matches(v Version) bool {
@@ -179,8 +262,8 @@ type AdvisoryView struct {
 	Ranges       []Range `json:"ranges"`
 	Severity     int     `json:"severity"`
 	Likelihood   int     `json:"likelihood"`
-	PublishedDay int64   `json:"published_day"`
-	ExploitedDay *int64  `json:"exploited_day"`
+	PublishedDay Day     `json:"published_day"`
+	ExploitedDay *Day    `json:"exploited_day"`
 }
 
 type ExposureKey struct {
@@ -193,8 +276,8 @@ type Exposure struct {
 	AdvisoryID   string
 	Package      string
 	Version      Version
-	OpenedDay    int64
-	FixBy        int64
+	OpenedDay    Day
+	FixBy        Day
 }
 
 type ExposureView struct {
@@ -202,8 +285,8 @@ type ExposureView struct {
 	AdvisoryID   string `json:"advisory_id"`
 	Package      string `json:"package"`
 	Version      string `json:"version"`
-	OpenedDay    int64  `json:"opened_day"`
-	FixBy        int64  `json:"fix_by"`
+	OpenedDay    Day    `json:"opened_day"`
+	FixBy        Day    `json:"fix_by"`
 	Exploited    bool   `json:"exploited"`
 	Overdue      bool   `json:"overdue"`
 }
@@ -215,13 +298,13 @@ type Upgrade struct {
 }
 
 type Plan struct {
-	Day      int64     `json:"day"`
+	Day      Day       `json:"day"`
 	Slots    int       `json:"slots"`
 	Upgrades []Upgrade `json:"upgrades"`
 }
 
 type SummaryView struct {
-	Day           int64 `json:"day"`
+	Day           Day   `json:"day"`
 	OpenExposures int   `json:"open_exposures"`
 	Overdue       int   `json:"overdue"`
 	ExploitedOpen int   `json:"exploited_open"`

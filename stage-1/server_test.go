@@ -190,8 +190,8 @@ func TestResetValidationLeavesStateIntact(t *testing.T) {
 	if err := json.Unmarshal(b, &sum); err != nil {
 		t.Fatalf("unmarshal summary: %v", err)
 	}
-	if sum.Day != 2 {
-		t.Fatalf("expected day 2 after failed resets, got %d", sum.Day)
+	if !sum.Day.Equal(NewDay(2)) {
+		t.Fatalf("expected day 2 after failed resets, got %s", sum.Day)
 	}
 }
 
@@ -271,8 +271,8 @@ func TestRequestCheckOrderAndStrictValidation(t *testing.T) {
 	env.mustStatus(resp, b, http.StatusOK)
 	var sum SummaryView
 	_ = json.Unmarshal(b, &sum)
-	if sum.Day != 10 {
-		t.Fatalf("refusal should not advance day; got %d, want 10", sum.Day)
+	if !sum.Day.Equal(NewDay(10)) {
+		t.Fatalf("refusal should not advance day; got %s, want 10", sum.Day)
 	}
 }
 
@@ -425,7 +425,7 @@ func TestExposuresLifecycleSummaryAndPagination(t *testing.T) {
 		t.Fatalf("expected 2 exposures for d1, got %+v", expResp)
 	}
 	if expResp.Exposures[0].AdvisoryID != "A1" || expResp.Exposures[0].Version != "1.1.0" ||
-		expResp.Exposures[0].OpenedDay != 3 || expResp.Exposures[0].FixBy != 10 || expResp.Exposures[0].Overdue {
+		!expResp.Exposures[0].OpenedDay.Equal(NewDay(3)) || !expResp.Exposures[0].FixBy.Equal(NewDay(10)) || expResp.Exposures[0].Overdue {
 		t.Fatalf("unexpected d1/A1 exposure: %+v", expResp.Exposures[0])
 	}
 
@@ -443,7 +443,7 @@ func TestExposuresLifecycleSummaryAndPagination(t *testing.T) {
 	if err := json.Unmarshal(b, &sum); err != nil {
 		t.Fatalf("unmarshal summary: %v", err)
 	}
-	if sum.Day != 11 || sum.OpenExposures != 4 || sum.Overdue != 1 || sum.ExploitedOpen != 2 || sum.Risk != 21350 {
+	if !sum.Day.Equal(NewDay(11)) || sum.OpenExposures != 4 || sum.Overdue != 1 || sum.ExploitedOpen != 2 || sum.Risk != 21350 {
 		t.Fatalf("unexpected summary: %+v", sum)
 	}
 
@@ -491,7 +491,7 @@ func TestExposuresLifecycleSummaryAndPagination(t *testing.T) {
 	resp, b = env.req("GET", "/exposures?deployment_id=d1", env.t1, "", "")
 	env.mustStatus(resp, b, http.StatusOK)
 	_ = json.Unmarshal(b, &expResp)
-	if len(expResp.Exposures) != 2 || expResp.Exposures[0].OpenedDay != 15 || expResp.Exposures[0].FixBy != 22 {
+	if len(expResp.Exposures) != 2 || !expResp.Exposures[0].OpenedDay.Equal(NewDay(15)) || !expResp.Exposures[0].FixBy.Equal(NewDay(22)) {
 		t.Fatalf("expected reopened exposure with opened_day=15, fix_by=22, got %+v", expResp.Exposures)
 	}
 }
@@ -713,4 +713,185 @@ func TestAdditionalEndpointEdgeCases(t *testing.T) {
 	if !strings.Contains(string(b), `"windows":[5,2]`) {
 		t.Fatalf("expected windows [5,2], got %s", string(b))
 	}
+}
+
+func TestCorruptedImportIdempotencyRejected(t *testing.T) {
+	env := newTestEnv(t)
+
+	// Exact repro from review #1: empty teams/deployments, tokens f/s/o, publish release with key k, export.
+	resp, b := env.req("POST", "/_test/reset", "", "", `{"teams":[],"deployments":[],"feed_token":"f","scanner_token":"s","ops_token":"o"}`)
+	env.mustStatus(resp, b, http.StatusNoContent)
+
+	resp, relOrig := env.req("POST", "/releases", "f", "k", `{"package":"a","version":"1.0.0","day":1}`)
+	env.mustStatus(resp, relOrig, http.StatusCreated)
+
+	// Also add a genuine stale_time refusal so we can test refusal tampering too.
+	resp, staleOrig := env.req("POST", "/releases", "f", "k-stale", `{"package":"a","version":"2.0.0","day":0}`)
+	env.mustErrorCode(resp, staleOrig, http.StatusConflict, "stale_time")
+
+	resp, expRaw := env.req("GET", "/_test/export", "", "", "")
+	env.mustStatus(resp, expRaw, http.StatusOK)
+
+	mutateAndExpect422 := func(name string, mutate func(doc *ExportDocument)) {
+		t.Helper()
+		var doc ExportDocument
+		if err := json.Unmarshal(expRaw, &doc); err != nil {
+			t.Fatalf("%s: unmarshal export: %v", name, err)
+		}
+		mutate(&doc)
+		tampered, err := json.Marshal(doc)
+		if err != nil {
+			t.Fatalf("%s: marshal tampered: %v", name, err)
+		}
+		r, body := env.req("POST", "/_test/import", "", "", string(tampered))
+		env.mustErrorCode(r, body, http.StatusUnprocessableEntity, "validation_failed")
+	}
+
+	// 1. Exact Reviewer repro: status=599 and response_json={"corrupted":true}
+	mutateAndExpect422("corrupted status and response", func(doc *ExportDocument) {
+		doc.Events[1].Idempotency.Status = 599
+		doc.Events[1].Idempotency.ResponseJSON = json.RawMessage(`{"corrupted":true}`)
+	})
+
+	// 2. Modified response_json value only
+	mutateAndExpect422("corrupted response payload", func(doc *ExportDocument) {
+		doc.Events[1].Idempotency.ResponseJSON = json.RawMessage(`{"release":{"package":"a","version":"9.9.9","day":1}}`)
+	})
+
+	// 3. Modified caller_id
+	mutateAndExpect422("corrupted caller_id", func(doc *ExportDocument) {
+		doc.Events[1].Idempotency.CallerID = "ops"
+	})
+
+	// 4. Modified path
+	mutateAndExpect422("corrupted path", func(doc *ExportDocument) {
+		doc.Events[1].Idempotency.Path = "/plans"
+	})
+
+	// 5. Modified canonical_body
+	mutateAndExpect422("corrupted canonical_body", func(doc *ExportDocument) {
+		doc.Events[1].Idempotency.CanonicalBody = `{"day":2,"package":"a","version":"1.0.0"}`
+	})
+
+	// 6. Tampered refusal status & code
+	mutateAndExpect422("corrupted refusal status", func(doc *ExportDocument) {
+		doc.Events[2].Idempotency.Status = 599
+		doc.Events[2].Idempotency.ResponseJSON = json.RawMessage(`{"corrupted":true}`)
+	})
+	mutateAndExpect422("corrupted refusal code", func(doc *ExportDocument) {
+		doc.Events[2].Idempotency.ResponseJSON = json.RawMessage(`{"error":{"code":"already_released","message":"wrong"}}`)
+	})
+
+	// 7. Forged refusal for a request that would NOT have been refused
+	mutateAndExpect422("forged refusal", func(doc *ExportDocument) {
+		doc.Events = append(doc.Events, Event{
+			Type: "idempotency_recorded",
+			Idempotency: &IdempotencyRecord{
+				CallerID:      "feed",
+				Key:           "k-forged",
+				Path:          "/releases",
+				CanonicalBody: `{"day":5,"package":"b","version":"1.0.0"}`,
+				Status:        409,
+				ResponseJSON:  json.RawMessage(`{"error":{"code":"stale_time","message":"fake"}}`),
+			},
+		})
+	})
+
+	// Verify state was NOT changed by any rejected import: original retry with key k still returns 201!
+	resp, retryBody := env.req("POST", "/releases", "f", "k", `{"package":"a","version":"1.0.0","day":1}`)
+	env.mustStatus(resp, retryBody, http.StatusCreated)
+	if !bytes.Equal(retryBody, relOrig) {
+		t.Fatalf("original retry changed after rejected imports:\ngot:  %s\nwant: %s", string(retryBody), string(relOrig))
+	}
+
+	// Verify unmodified export still imports cleanly with 204!
+	resp, b = env.req("POST", "/_test/import", "", "", string(expRaw))
+	env.mustStatus(resp, b, http.StatusNoContent)
+	resp, retryBody = env.req("POST", "/releases", "f", "k", `{"package":"a","version":"1.0.0","day":1}`)
+	env.mustStatus(resp, retryBody, http.StatusCreated)
+}
+
+func TestArbitraryPrecisionDayAndFixByNoOverflow(t *testing.T) {
+	env := newTestEnv(t)
+
+	// 1. Exact Reviewer repro at int64 max boundary: 9223372036854775807 (mod 7 == 0)
+	// Note: 9223372036854775807 % 7 == 0; 9223372036854775814 % 7 == 0; 9223372036854775815 % 7 == 1
+	resp, b := env.req("POST", "/_test/reset", "", "", `{
+		"teams": [{"team_id": "t1", "token": "tt1"}],
+		"deployments": [{"deployment_id": "d", "team_id": "t1", "criticality": 3, "windows": [0, 1]}],
+		"feed_token": "f", "scanner_token": "s", "ops_token": "o"
+	}`)
+	env.mustStatus(resp, b, http.StatusNoContent)
+
+	const maxI64 = "9223372036854775807"
+	const fixByExact = "9223372036854775814"
+	const overdueDay = "9223372036854775815"
+
+	resp, b = env.req("POST", "/releases", "f", "r1", `{"package":"a","version":"1.0.0","day":`+maxI64+`}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+	resp, b = env.req("POST", "/releases", "f", "r2", `{"package":"a","version":"2.0.0","day":`+maxI64+`}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+	resp, b = env.req("POST", "/deployments/d/scans", "s", "s1", `{"day":`+maxI64+`,"packages":[{"package":"a","version":"1.0.0"}]}`)
+	env.mustStatus(resp, b, http.StatusOK)
+	resp, b = env.req("POST", "/advisories", "f", "a1", `{"advisory_id":"A","package":"a","ranges":[{"introduced":null,"fixed":"2.0.0"}],"severity":100,"likelihood":0,"day":`+maxI64+`}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+
+	// GET /exposures on opening day maxI64: fix_by must be 9223372036854775814 and overdue=false!
+	resp, b = env.req("GET", "/exposures", "o", "", "")
+	env.mustStatus(resp, b, http.StatusOK)
+	wantSub1 := `"opened_day":` + maxI64 + `,"fix_by":` + fixByExact + `,"exploited":false,"overdue":false`
+	if !strings.Contains(string(b), wantSub1) {
+		t.Fatalf("unexpected exposures at MaxInt64:\ngot:  %s\nwant substring: %s", string(b), wantSub1)
+	}
+
+	// Advance day to exact fix_by (9223372036854775814): still NOT overdue (d > fix_by is false)!
+	resp, b = env.req("POST", "/releases", "f", "r3", `{"package":"b","version":"1.0.0","day":`+fixByExact+`}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+	resp, b = env.req("GET", "/exposures", "o", "", "")
+	env.mustStatus(resp, b, http.StatusOK)
+	if !strings.Contains(string(b), `"overdue":false`) {
+		t.Fatalf("expected overdue=false on exact fix_by day, got %s", string(b))
+	}
+
+	// Advance day to fix_by + 1 (9223372036854775815): now overdue=true, summary risk = 3*100*5 = 1500!
+	resp, b = env.req("POST", "/plans", "o", "p-over", `{"day":`+overdueDay+`,"slots":1}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+	if !strings.Contains(string(b), `"day":`+overdueDay) || !strings.Contains(string(b), `"version":"2.0.0"`) {
+		t.Fatalf("unexpected plan at >MaxInt64 day: %s", string(b))
+	}
+	resp, b = env.req("GET", "/summary", "o", "", "")
+	env.mustStatus(resp, b, http.StatusOK)
+	if !strings.Contains(string(b), `"day":`+overdueDay) || !strings.Contains(string(b), `"overdue":1`) || !strings.Contains(string(b), `"risk":1500`) {
+		t.Fatalf("unexpected summary at >MaxInt64 day: %s", string(b))
+	}
+
+	// 2. Values far above int64 AND uint64 (35-digit day) + restart + export/import round-trip!
+	const hugeDay = "99999999999999999999999999999999999"
+	const hugeFixBy = "100000000000000000000000000000000029" // +30 for severity 75
+	resp, b = env.req("POST", "/advisories", "f", "a-huge",
+		`{"advisory_id":"HUGE","package":"a","ranges":[{"introduced":null,"fixed":null}],"severity":75,"likelihood":50,"day":`+hugeDay+`}`)
+	env.mustStatus(resp, b, http.StatusCreated)
+
+	// Export, restart, and import into a second server
+	resp, expBytes := env.req("GET", "/_test/export", "", "", "")
+	env.mustStatus(resp, expBytes, http.StatusOK)
+
+	env.restart()
+	resp, b = env.req("GET", "/exposures", "o", "", "")
+	env.mustStatus(resp, b, http.StatusOK)
+	if !strings.Contains(string(b), `"opened_day":`+hugeDay+`,"fix_by":`+hugeFixBy+`,"exploited":false,"overdue":false`) {
+		t.Fatalf("huge day exposure mismatch after restart: %s", string(b))
+	}
+
+	env2 := newTestEnv(t)
+	resp, b = env2.req("POST", "/_test/import", "", "", string(expBytes))
+	env2.mustStatus(resp, b, http.StatusNoContent)
+	resp, b = env2.req("GET", "/exposures", "o", "", "")
+	env2.mustStatus(resp, b, http.StatusOK)
+	if !strings.Contains(string(b), `"opened_day":`+hugeDay+`,"fix_by":`+hugeFixBy+`,"exploited":false,"overdue":false`) {
+		t.Fatalf("huge day exposure mismatch after import: %s", string(b))
+	}
+	// Stale day check works accurately on arbitrary-precision days too (maxI64 < hugeDay -> 409 stale_time)
+	resp, b = env2.req("POST", "/releases", "f", "r-stale-huge", `{"package":"c","version":"1.0.0","day":`+maxI64+`}`)
+	env2.mustErrorCode(resp, b, http.StatusConflict, "stale_time")
 }

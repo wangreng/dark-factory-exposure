@@ -6,11 +6,11 @@ import (
 
 // computePlan implements the optimized Stage 1 patch planning policy (§2.5 of brief)
 // while strictly satisfying §1 rules 3 & 4.
-func (s *State) computePlan(day int64, slots int) []Upgrade {
+func (s *State) computePlan(day Day, slots int) []Upgrade {
 	if slots == 0 {
 		return []Upgrade{}
 	}
-	dow := int(day % 7)
+	dow := day.Mod7()
 
 	type depPkgKey struct {
 		depID string
@@ -35,7 +35,7 @@ func (s *State) computePlan(day int64, slots int) []Upgrade {
 			if inWin {
 				delta := int64(7)
 				for k := int64(1); k <= 7; k++ {
-					if winSet[int((day+k)%7)] {
+					if winSet[(dow+int(k))%7] {
 						delta = k
 						break
 					}
@@ -67,17 +67,18 @@ func (s *State) computePlan(day int64, slots int) []Upgrade {
 	//   expMult = 10000 if exploited else (1000 + 3*likelihood)
 	//   overdueMult = 5 if t > fixBy else 1
 	//   daily = criticality * severity * expMult * overdueMult
-	projectedLoss := func(crit int, adv *Advisory, fixBy int64, delta int64) int64 {
+	projectedLoss := func(crit int, adv *Advisory, fixBy Day, delta int64) int64 {
 		var expMult int64
-		if adv.ExploitedDay != nil && *adv.ExploitedDay <= day {
+		if adv.ExploitedDay != nil && adv.ExploitedDay.Cmp(day) <= 0 {
 			expMult = 10000
 		} else {
 			expMult = int64(1000 + 3*adv.Likelihood)
 		}
 		base := int64(crit) * int64(adv.Severity) * expMult
 		var total int64
-		for t := day; t < day+delta; t++ {
-			if t > fixBy {
+		for k := int64(0); k < delta; k++ {
+			t := day.AddInt64(k)
+			if t.Cmp(fixBy) > 0 {
 				total += base * 5
 			} else {
 				total += base
@@ -141,13 +142,13 @@ func (s *State) computePlan(day int64, slots int) []Upgrade {
 				}
 				if adv.Matches(v) {
 					newlyOpened++
-					newFixBy := day + slaDays(adv.Severity)
+					newFixBy := day.AddInt64(slaDays(adv.Severity))
 					openedScore += projectedLoss(dep.Criticality, adv, newFixBy, delta)
 					w := int64(dep.Criticality) * int64(adv.Severity)
-					if adv.ExploitedDay != nil && *adv.ExploitedDay <= day {
+					if adv.ExploitedDay != nil && adv.ExploitedDay.Cmp(day) <= 0 {
 						w *= 10
 					}
-					if day > newFixBy {
+					if day.Cmp(newFixBy) > 0 {
 						w *= 5
 					}
 					openedTodayW += w

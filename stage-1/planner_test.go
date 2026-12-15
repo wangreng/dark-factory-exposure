@@ -238,11 +238,11 @@ func TestPlannerWindowGapOverdueCliffAndLikelihood(t *testing.T) {
 	}
 }
 
-func computeBaselinePlan(s *State, day int64, slots int) []Upgrade {
+func computeBaselinePlan(s *State, day Day, slots int) []Upgrade {
 	if slots == 0 {
 		return []Upgrade{}
 	}
-	dow := int(day % 7)
+	dow := day.Mod7()
 	type cand struct {
 		exp *Exposure
 		w   int64
@@ -313,38 +313,39 @@ func TestPlannerBeatsBaselineOnQuarterLoss(t *testing.T) {
 			{"liba", "1.0.0"}, {"liba", "1.1.0"}, {"liba", "1.2.0"},
 			{"libb", "1.0.0"}, {"libb", "1.1.0"},
 		} {
-			_ = st.applyReleasePublished(&ReleasePayload{Package: rv[0], Version: rv[1], Day: 0})
+			_ = st.applyReleasePublished(&ReleasePayload{Package: rv[0], Version: rv[1], Day: DayZero()})
 		}
 		v10, v11, v12 := "1.0.0", "1.1.0", "1.2.0"
 		_ = st.applyAdvisoryPublished(&AdvisoryPayload{
 			AdvisoryID: "A1", Package: "liba",
-			Ranges: []Range{{Introduced: &v10, Fixed: &v11}}, Severity: 60, Likelihood: 400, Day: 0,
+			Ranges: []Range{{Introduced: &v10, Fixed: &v11}}, Severity: 60, Likelihood: 400, Day: DayZero(),
 		})
 		_ = st.applyAdvisoryPublished(&AdvisoryPayload{
 			AdvisoryID: "A2", Package: "liba",
-			Ranges: []Range{{Introduced: &v10, Fixed: &v12}}, Severity: 55, Likelihood: 400, Day: 0,
+			Ranges: []Range{{Introduced: &v10, Fixed: &v12}}, Severity: 55, Likelihood: 400, Day: DayZero(),
 		})
 		_ = st.applyAdvisoryPublished(&AdvisoryPayload{
 			AdvisoryID: "B1", Package: "libb",
-			Ranges: []Range{{Introduced: &v10, Fixed: &v11}}, Severity: 75, Likelihood: 50, Day: 0,
+			Ranges: []Range{{Introduced: &v10, Fixed: &v11}}, Severity: 75, Likelihood: 50, Day: DayZero(),
 		})
 
-		_ = st.applyScanReported(&ScanPayload{DeploymentID: "d_daily", Day: 0, Packages: []InstalledPackage{{Package: "libb", Version: "1.0.0"}}})
-		_ = st.applyScanReported(&ScanPayload{DeploymentID: "d_weekly", Day: 0, Packages: []InstalledPackage{{Package: "libb", Version: "1.0.0"}}})
-		_ = st.applyScanReported(&ScanPayload{DeploymentID: "d_bundle", Day: 0, Packages: []InstalledPackage{{Package: "liba", Version: "1.0.0"}}})
+		_ = st.applyScanReported(&ScanPayload{DeploymentID: "d_daily", Day: DayZero(), Packages: []InstalledPackage{{Package: "libb", Version: "1.0.0"}}})
+		_ = st.applyScanReported(&ScanPayload{DeploymentID: "d_weekly", Day: DayZero(), Packages: []InstalledPackage{{Package: "libb", Version: "1.0.0"}}})
+		_ = st.applyScanReported(&ScanPayload{DeploymentID: "d_bundle", Day: DayZero(), Packages: []InstalledPackage{{Package: "liba", Version: "1.0.0"}}})
 
 		var totalLoss int64
 		for d := int64(0); d < 28; d++ {
+			day := NewDay(d)
 			if d == 2 {
-				_ = st.applyAdvisoryExploited(&AdvisoryExploitedPayload{AdvisoryID: "A2", Day: d})
+				_ = st.applyAdvisoryExploited(&AdvisoryExploitedPayload{AdvisoryID: "A2", Day: day})
 			}
 			var ups []Upgrade
 			if useOptimized {
-				ups = st.computePlan(d, 1)
+				ups = st.computePlan(day, 1)
 			} else {
-				ups = computeBaselinePlan(st, d, 1)
+				ups = computeBaselinePlan(st, day, 1)
 			}
-			_ = st.applyPlanCreated(&Plan{Day: d, Slots: 1, Upgrades: ups}, true)
+			_ = st.applyPlanCreated(&Plan{Day: day, Slots: 1, Upgrades: ups}, true)
 			// Carry out upgrades via scan on the same day
 			byDep := map[string][]Upgrade{}
 			for _, u := range ups {
@@ -363,7 +364,7 @@ func TestPlannerBeatsBaselineOnQuarterLoss(t *testing.T) {
 				for k, v := range pkgs {
 					list = append(list, InstalledPackage{Package: k, Version: v})
 				}
-				_ = st.applyScanReported(&ScanPayload{DeploymentID: depID, Day: d, Packages: list})
+				_ = st.applyScanReported(&ScanPayload{DeploymentID: depID, Day: day, Packages: list})
 			}
 			totalLoss += st.computeSummary().Risk
 		}

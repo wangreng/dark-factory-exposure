@@ -7,9 +7,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
+	"strings"
 	"sync"
 )
 
@@ -19,13 +21,13 @@ type TokenRotatedPayload struct {
 	Role   string `json:"role,omitempty"`
 	TeamID string `json:"team_id,omitempty"`
 	Token  string `json:"token"`
-	Day    int64  `json:"day"`
+	Day    Day    `json:"day"`
 }
 
 type ReleasePayload struct {
 	Package string `json:"package"`
 	Version string `json:"version"`
-	Day     int64  `json:"day"`
+	Day     Day    `json:"day"`
 }
 
 type AdvisoryPayload struct {
@@ -34,23 +36,23 @@ type AdvisoryPayload struct {
 	Ranges     []Range `json:"ranges"`
 	Severity   int     `json:"severity"`
 	Likelihood int     `json:"likelihood"`
-	Day        int64   `json:"day"`
+	Day        Day     `json:"day"`
 }
 
 type AdvisoryExploitedPayload struct {
 	AdvisoryID string `json:"advisory_id"`
-	Day        int64  `json:"day"`
+	Day        Day    `json:"day"`
 }
 
 type ScanPayload struct {
 	DeploymentID string             `json:"deployment_id"`
-	Day          int64              `json:"day"`
+	Day          Day                `json:"day"`
 	Packages     []InstalledPackage `json:"packages"`
 }
 
 type DeploymentChangePayload struct {
 	DeploymentID string `json:"deployment_id"`
-	Day          int64  `json:"day"`
+	Day          Day    `json:"day"`
 	Criticality  *int   `json:"criticality,omitempty"`
 	Windows      []int  `json:"windows,omitempty"`
 }
@@ -81,32 +83,33 @@ type State struct {
 	ActiveTokens       map[string]Caller
 	SeenTokens         map[string]bool
 	CallerToken        map[string]string
-	HighestAcceptedDay int64
-	Releases           map[string]map[Version]int64
+	HighestAcceptedDay Day
+	Releases           map[string]map[Version]Day
 	ReleaseVersions    map[string][]Version
 	Advisories         map[string]*Advisory
 	AdvisoriesByPkg    map[string][]*Advisory
 	Exposures          map[ExposureKey]*Exposure
-	Plans              map[int64]*Plan
+	Plans              map[string]*Plan
 	Idempotency        map[IdempotencyKey]*IdempotencyRecord
 	EpochEvents        []Event
 }
 
 func newEmptyState() *State {
 	return &State{
-		Teams:           make(map[string]bool),
-		Deployments:     make(map[string]*Deployment),
-		ActiveTokens:    make(map[string]Caller),
-		SeenTokens:      make(map[string]bool),
-		CallerToken:     make(map[string]string),
-		Releases:        make(map[string]map[Version]int64),
-		ReleaseVersions: make(map[string][]Version),
-		Advisories:      make(map[string]*Advisory),
-		AdvisoriesByPkg: make(map[string][]*Advisory),
-		Exposures:       make(map[ExposureKey]*Exposure),
-		Plans:           make(map[int64]*Plan),
-		Idempotency:     make(map[IdempotencyKey]*IdempotencyRecord),
-		EpochEvents:     make([]Event, 0),
+		Teams:              make(map[string]bool),
+		Deployments:        make(map[string]*Deployment),
+		ActiveTokens:       make(map[string]Caller),
+		SeenTokens:         make(map[string]bool),
+		CallerToken:        make(map[string]string),
+		HighestAcceptedDay: DayZero(),
+		Releases:           make(map[string]map[Version]Day),
+		ReleaseVersions:    make(map[string][]Version),
+		Advisories:         make(map[string]*Advisory),
+		AdvisoriesByPkg:    make(map[string][]*Advisory),
+		Exposures:          make(map[ExposureKey]*Exposure),
+		Plans:              make(map[string]*Plan),
+		Idempotency:        make(map[IdempotencyKey]*IdempotencyRecord),
+		EpochEvents:        make([]Event, 0),
 	}
 }
 
@@ -158,8 +161,14 @@ func (s *State) recordIdempotency(rec *IdempotencyRecord) {
 	s.Idempotency[IdempotencyKey{CallerID: cp.CallerID, Key: cp.Key}] = &cp
 }
 
+func (s *State) advanceDay(d Day) {
+	if d.Cmp(s.HighestAcceptedDay) > 0 {
+		s.HighestAcceptedDay = d.Clone()
+	}
+}
+
 func (s *State) applyTokenRotated(p *TokenRotatedPayload) error {
-	if p.Day < s.HighestAcceptedDay {
+	if p.Day.Cmp(s.HighestAcceptedDay) < 0 {
 		return errors.New("stale day in token_rotated")
 	}
 	var target Caller
@@ -180,14 +189,12 @@ func (s *State) applyTokenRotated(p *TokenRotatedPayload) error {
 	s.ActiveTokens[p.Token] = target
 	s.SeenTokens[p.Token] = true
 	s.CallerToken[target.ID()] = p.Token
-	if p.Day > s.HighestAcceptedDay {
-		s.HighestAcceptedDay = p.Day
-	}
+	s.advanceDay(p.Day)
 	return nil
 }
 
 func (s *State) applyReleasePublished(p *ReleasePayload) error {
-	if p.Day < s.HighestAcceptedDay {
+	if p.Day.Cmp(s.HighestAcceptedDay) < 0 {
 		return errors.New("stale day in release_published")
 	}
 	ver, ok := ParseVersion(p.Version)
@@ -195,12 +202,12 @@ func (s *State) applyReleasePublished(p *ReleasePayload) error {
 		return errors.New("invalid version in release_published")
 	}
 	if s.Releases[p.Package] == nil {
-		s.Releases[p.Package] = make(map[Version]int64)
+		s.Releases[p.Package] = make(map[Version]Day)
 	}
 	if _, exists := s.Releases[p.Package][ver]; exists {
 		return errors.New("duplicate release")
 	}
-	s.Releases[p.Package][ver] = p.Day
+	s.Releases[p.Package][ver] = p.Day.Clone()
 	vers := s.ReleaseVersions[p.Package]
 	idx := sort.Search(len(vers), func(i int) bool {
 		return vers[i].Compare(ver) >= 0
@@ -210,14 +217,12 @@ func (s *State) applyReleasePublished(p *ReleasePayload) error {
 	vers[idx] = ver
 	s.ReleaseVersions[p.Package] = vers
 
-	if p.Day > s.HighestAcceptedDay {
-		s.HighestAcceptedDay = p.Day
-	}
+	s.advanceDay(p.Day)
 	return nil
 }
 
 func (s *State) applyAdvisoryPublished(p *AdvisoryPayload) error {
-	if p.Day < s.HighestAcceptedDay {
+	if p.Day.Cmp(s.HighestAcceptedDay) < 0 {
 		return errors.New("stale day in advisory_published")
 	}
 	if _, exists := s.Advisories[p.AdvisoryID]; exists {
@@ -248,13 +253,13 @@ func (s *State) applyAdvisoryPublished(p *AdvisoryPayload) error {
 		Ranges:       ranges,
 		Severity:     p.Severity,
 		Likelihood:   p.Likelihood,
-		PublishedDay: p.Day,
+		PublishedDay: p.Day.Clone(),
 		ExploitedDay: nil,
 	}
 	s.Advisories[adv.AdvisoryID] = adv
 	s.AdvisoriesByPkg[adv.Package] = append(s.AdvisoriesByPkg[adv.Package], adv)
 
-	fixBy := p.Day + slaDays(adv.Severity)
+	fixBy := p.Day.AddInt64(slaDays(adv.Severity))
 	for _, dep := range s.Deployments {
 		if ver, installed := dep.Packages[adv.Package]; installed && adv.Matches(ver) {
 			key := ExposureKey{DeploymentID: dep.DeploymentID, AdvisoryID: adv.AdvisoryID}
@@ -263,20 +268,18 @@ func (s *State) applyAdvisoryPublished(p *AdvisoryPayload) error {
 				AdvisoryID:   adv.AdvisoryID,
 				Package:      adv.Package,
 				Version:      ver,
-				OpenedDay:    p.Day,
-				FixBy:        fixBy,
+				OpenedDay:    p.Day.Clone(),
+				FixBy:        fixBy.Clone(),
 			}
 		}
 	}
 
-	if p.Day > s.HighestAcceptedDay {
-		s.HighestAcceptedDay = p.Day
-	}
+	s.advanceDay(p.Day)
 	return nil
 }
 
 func (s *State) applyAdvisoryExploited(p *AdvisoryExploitedPayload) error {
-	if p.Day < s.HighestAcceptedDay {
+	if p.Day.Cmp(s.HighestAcceptedDay) < 0 {
 		return errors.New("stale day in advisory_exploited")
 	}
 	adv, ok := s.Advisories[p.AdvisoryID]
@@ -286,16 +289,13 @@ func (s *State) applyAdvisoryExploited(p *AdvisoryExploitedPayload) error {
 	if adv.ExploitedDay != nil {
 		return errors.New("advisory already exploited")
 	}
-	d := p.Day
-	adv.ExploitedDay = &d
-	if p.Day > s.HighestAcceptedDay {
-		s.HighestAcceptedDay = p.Day
-	}
+	adv.ExploitedDay = p.Day.Ptr()
+	s.advanceDay(p.Day)
 	return nil
 }
 
 func (s *State) applyScanReported(p *ScanPayload) error {
-	if p.Day < s.HighestAcceptedDay {
+	if p.Day.Cmp(s.HighestAcceptedDay) < 0 {
 		return errors.New("stale day in scan_reported")
 	}
 	dep, ok := s.Deployments[p.DeploymentID]
@@ -323,8 +323,7 @@ func (s *State) applyScanReported(p *ScanPayload) error {
 	}
 
 	dep.Packages = newPkgs
-	d := p.Day
-	dep.LastScanDay = &d
+	dep.LastScanDay = p.Day.Ptr()
 
 	for pkg := range affectedPkgs {
 		ver, installed := newPkgs[pkg]
@@ -339,8 +338,8 @@ func (s *State) applyScanReported(p *ScanPayload) error {
 						AdvisoryID:   adv.AdvisoryID,
 						Package:      pkg,
 						Version:      ver,
-						OpenedDay:    p.Day,
-						FixBy:        p.Day + slaDays(adv.Severity),
+						OpenedDay:    p.Day.Clone(),
+						FixBy:        p.Day.AddInt64(slaDays(adv.Severity)),
 					}
 				}
 			} else {
@@ -349,14 +348,12 @@ func (s *State) applyScanReported(p *ScanPayload) error {
 		}
 	}
 
-	if p.Day > s.HighestAcceptedDay {
-		s.HighestAcceptedDay = p.Day
-	}
+	s.advanceDay(p.Day)
 	return nil
 }
 
 func (s *State) applyDeploymentChanged(p *DeploymentChangePayload) error {
-	if p.Day < s.HighestAcceptedDay {
+	if p.Day.Cmp(s.HighestAcceptedDay) < 0 {
 		return errors.New("stale day in deployment_changed")
 	}
 	dep, ok := s.Deployments[p.DeploymentID]
@@ -371,17 +368,16 @@ func (s *State) applyDeploymentChanged(p *DeploymentChangePayload) error {
 		copy(win, p.Windows)
 		dep.Windows = win
 	}
-	if p.Day > s.HighestAcceptedDay {
-		s.HighestAcceptedDay = p.Day
-	}
+	s.advanceDay(p.Day)
 	return nil
 }
 
 func (s *State) applyPlanCreated(p *Plan, verifyRules bool) error {
-	if p.Day < s.HighestAcceptedDay {
+	if p.Day.Cmp(s.HighestAcceptedDay) < 0 {
 		return errors.New("stale day in plan_created")
 	}
-	if _, exists := s.Plans[p.Day]; exists {
+	dayKey := p.Day.String()
+	if _, exists := s.Plans[dayKey]; exists {
 		return errors.New("plan already exists for day")
 	}
 	if verifyRules {
@@ -389,7 +385,7 @@ func (s *State) applyPlanCreated(p *Plan, verifyRules bool) error {
 			return errors.New("plan upgrades exceed slots")
 		}
 		seenDP := make(map[string]bool, len(p.Upgrades))
-		dow := int(p.Day % 7)
+		dow := p.Day.Mod7()
 		for _, u := range p.Upgrades {
 			dep, ok := s.Deployments[u.DeploymentID]
 			if !ok {
@@ -403,7 +399,7 @@ func (s *State) applyPlanCreated(p *Plan, verifyRules bool) error {
 				}
 			}
 			if !inWindow {
-				return fmt.Errorf("deployment %q not in maintenance window on day %d", u.DeploymentID, p.Day)
+				return fmt.Errorf("deployment %q not in maintenance window on day %s", u.DeploymentID, dayKey)
 			}
 			curVer, installed := dep.Packages[u.Package]
 			if !installed {
@@ -425,18 +421,46 @@ func (s *State) applyPlanCreated(p *Plan, verifyRules bool) error {
 			}
 			seenDP[dpKey] = true
 		}
+		// Rule 4 verification: fewer than slots upgrades only when no further allowed upgrade closes an open exposure.
+		if len(p.Upgrades) < p.Slots {
+			for _, exp := range s.Exposures {
+				dpKey := exp.DeploymentID + "\x00" + exp.Package
+				if seenDP[dpKey] {
+					continue
+				}
+				dep := s.Deployments[exp.DeploymentID]
+				inWin := false
+				for _, w := range dep.Windows {
+					if w == dow {
+						inWin = true
+						break
+					}
+				}
+				if !inWin {
+					continue
+				}
+				curVer, installed := dep.Packages[exp.Package]
+				if !installed {
+					continue
+				}
+				adv := s.Advisories[exp.AdvisoryID]
+				for _, relVer := range s.ReleaseVersions[exp.Package] {
+					if relVer.Compare(curVer) > 0 && !adv.Matches(relVer) {
+						return errors.New("plan violates rule 4: missed exposure-closing upgrade while slots remained")
+					}
+				}
+			}
+		}
 	}
 
 	upgrades := make([]Upgrade, len(p.Upgrades))
 	copy(upgrades, p.Upgrades)
-	s.Plans[p.Day] = &Plan{
-		Day:      p.Day,
+	s.Plans[dayKey] = &Plan{
+		Day:      p.Day.Clone(),
 		Slots:    p.Slots,
 		Upgrades: upgrades,
 	}
-	if p.Day > s.HighestAcceptedDay {
-		s.HighestAcceptedDay = p.Day
-	}
+	s.advanceDay(p.Day)
 	return nil
 }
 
@@ -560,10 +584,9 @@ func (s *State) deploymentView(dep *Deployment) DeploymentView {
 		return pkgs[i].Package < pkgs[j].Package
 	})
 
-	var lastScan *int64
+	var lastScan *Day
 	if dep.LastScanDay != nil {
-		v := *dep.LastScanDay
-		lastScan = &v
+		lastScan = dep.LastScanDay.Ptr()
 	}
 
 	return DeploymentView{
@@ -581,10 +604,9 @@ func (s *State) advisoryView(adv *Advisory) AdvisoryView {
 	for i, r := range adv.Ranges {
 		ranges[i] = r.Clone()
 	}
-	var expDay *int64
+	var expDay *Day
 	if adv.ExploitedDay != nil {
-		v := *adv.ExploitedDay
-		expDay = &v
+		expDay = adv.ExploitedDay.Ptr()
 	}
 	return AdvisoryView{
 		AdvisoryID:   adv.AdvisoryID,
@@ -592,19 +614,19 @@ func (s *State) advisoryView(adv *Advisory) AdvisoryView {
 		Ranges:       ranges,
 		Severity:     adv.Severity,
 		Likelihood:   adv.Likelihood,
-		PublishedDay: adv.PublishedDay,
+		PublishedDay: adv.PublishedDay.Clone(),
 		ExploitedDay: expDay,
 	}
 }
 
-func (s *State) exposureWeightOnDay(exp *Exposure, d int64) int64 {
+func (s *State) exposureWeightOnDay(exp *Exposure, d Day) int64 {
 	dep := s.Deployments[exp.DeploymentID]
 	adv := s.Advisories[exp.AdvisoryID]
 	w := int64(dep.Criticality) * int64(adv.Severity)
-	if adv.ExploitedDay != nil && *adv.ExploitedDay <= d {
+	if adv.ExploitedDay != nil && adv.ExploitedDay.Cmp(d) <= 0 {
 		w *= 10
 	}
-	if d > exp.FixBy {
+	if d.Cmp(exp.FixBy) > 0 {
 		w *= 5
 	}
 	return w
@@ -613,14 +635,14 @@ func (s *State) exposureWeightOnDay(exp *Exposure, d int64) int64 {
 func (s *State) computeSummary() SummaryView {
 	d := s.HighestAcceptedDay
 	var res SummaryView
-	res.Day = d
+	res.Day = d.Clone()
 	for _, exp := range s.Exposures {
 		adv := s.Advisories[exp.AdvisoryID]
 		res.OpenExposures++
-		if d > exp.FixBy {
+		if d.Cmp(exp.FixBy) > 0 {
 			res.Overdue++
 		}
-		if adv.ExploitedDay != nil && *adv.ExploitedDay <= d {
+		if adv.ExploitedDay != nil && adv.ExploitedDay.Cmp(d) <= 0 {
 			res.ExploitedOpen++
 		}
 		res.Risk += s.exposureWeightOnDay(exp, d)
@@ -752,7 +774,7 @@ func (st *Store) appendEventLocked(ev Event) error {
 	return st.logFile.Sync()
 }
 
-// Strict validation of imported JSON document & events.
+// Strict validation of imported JSON document, events, and idempotency records.
 
 func parseAndValidateImport(v *jval) ([]Event, *State, error) {
 	obj, err := requireObject(v, map[string]bool{
@@ -789,8 +811,8 @@ func parseAndValidateImport(v *jval) ([]Event, *State, error) {
 		} else if i == 0 {
 			return nil, nil, errors.New("non-empty import must begin with reset event")
 		}
-		if ev.Idempotency != nil {
-			if err := validateIdempotencyCallerInState(sim, ev.Idempotency); err != nil {
+		if ev.Type != "reset" {
+			if err := validateImportedEventIdempotency(sim, ev); err != nil {
 				return nil, nil, fmt.Errorf("event[%d] idempotency: %w", i, err)
 			}
 		}
@@ -802,19 +824,415 @@ func parseAndValidateImport(v *jval) ([]Event, *State, error) {
 	return events, sim, nil
 }
 
-func validateIdempotencyCallerInState(sim *State, rec *IdempotencyRecord) error {
-	switch {
-	case rec.CallerID == "feed" || rec.CallerID == "scanner" || rec.CallerID == "ops":
-	case len(rec.CallerID) > 5 && rec.CallerID[:5] == "team:":
-		tid := rec.CallerID[5:]
-		if !sim.Teams[tid] {
-			return fmt.Errorf("unknown team caller %q", rec.CallerID)
+func canonicalizeJSONBytes(b []byte) (string, error) {
+	jv, err := parseStrictJSON(b)
+	if err != nil {
+		return "", err
+	}
+	return jv.canonical(), nil
+}
+
+func rangesEqual(a, b []Range) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if (a[i].Introduced == nil) != (b[i].Introduced == nil) {
+			return false
 		}
-	default:
-		return fmt.Errorf("invalid caller_id %q", rec.CallerID)
+		if a[i].Introduced != nil && *a[i].Introduced != *b[i].Introduced {
+			return false
+		}
+		if (a[i].Fixed == nil) != (b[i].Fixed == nil) {
+			return false
+		}
+		if a[i].Fixed != nil && *a[i].Fixed != *b[i].Fixed {
+			return false
+		}
+	}
+	return true
+}
+
+func intsEqual(a, b []int) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// validateImportedEventIdempotency checks that every non-reset imported event's IdempotencyRecord
+// (caller_id, key, path, canonical_body, status, response_json) is completely consistent with
+// the event payload and the replayed prior state sim.
+func validateImportedEventIdempotency(sim *State, ev Event) error {
+	rec := ev.Idempotency
+	if rec == nil {
+		return errors.New("missing idempotency record")
 	}
 	if _, exists := sim.Idempotency[IdempotencyKey{CallerID: rec.CallerID, Key: rec.Key}]; exists {
 		return fmt.Errorf("duplicate idempotency key %q for caller %q", rec.Key, rec.CallerID)
+	}
+
+	bodyVal, err := parseStrictJSON([]byte(rec.CanonicalBody))
+	if err != nil || bodyVal.kind != jObject {
+		return errors.New("invalid canonical_body")
+	}
+	if bodyVal.canonical() != rec.CanonicalBody {
+		return errors.New("canonical_body is not canonical JSON")
+	}
+	respVal, err := parseStrictJSON(rec.ResponseJSON)
+	if err != nil || respVal.kind != jObject {
+		return errors.New("invalid response_json")
+	}
+	gotRespCanon := respVal.canonical()
+
+	checkResp := func(expectedObj any) error {
+		b, err := json.Marshal(expectedObj)
+		if err != nil {
+			return err
+		}
+		wantCanon, err := canonicalizeJSONBytes(b)
+		if err != nil {
+			return err
+		}
+		if gotRespCanon != wantCanon {
+			return errors.New("response_json does not match event state")
+		}
+		return nil
+	}
+
+	switch ev.Type {
+	case "token_rotated":
+		p := ev.TokenRotated
+		if rec.CallerID != "ops" || rec.Path != "/tokens" || rec.Status != http.StatusOK {
+			return errors.New("inconsistent token_rotated idempotency metadata")
+		}
+		req, err := parseTokenRequest(bodyVal)
+		if err != nil || req.Role != p.Role || req.TeamID != p.TeamID || req.Token != p.Token || !req.Day.Equal(p.Day) {
+			return errors.New("token_rotated canonical_body mismatch")
+		}
+		type tokenResp struct {
+			Role   string `json:"role,omitempty"`
+			TeamID string `json:"team_id,omitempty"`
+			Day    Day    `json:"day"`
+		}
+		return checkResp(struct {
+			Token tokenResp `json:"token"`
+		}{
+			Token: tokenResp{Role: p.Role, TeamID: p.TeamID, Day: p.Day},
+		})
+
+	case "release_published":
+		p := ev.ReleasePublished
+		if rec.CallerID != "feed" || rec.Path != "/releases" || rec.Status != http.StatusCreated {
+			return errors.New("inconsistent release_published idempotency metadata")
+		}
+		req, err := parseReleaseRequest(bodyVal)
+		if err != nil || req.Package != p.Package || req.Version.String() != p.Version || !req.Day.Equal(p.Day) {
+			return errors.New("release_published canonical_body mismatch")
+		}
+		return checkResp(struct {
+			Release *ReleasePayload `json:"release"`
+		}{Release: p})
+
+	case "advisory_published":
+		p := ev.AdvisoryPublished
+		if rec.CallerID != "feed" || rec.Path != "/advisories" || rec.Status != http.StatusCreated {
+			return errors.New("inconsistent advisory_published idempotency metadata")
+		}
+		req, err := parseAdvisoryRequest(bodyVal)
+		if err != nil || req.AdvisoryID != p.AdvisoryID || req.Package != p.Package ||
+			!rangesEqual(req.Ranges, p.Ranges) || req.Severity != p.Severity ||
+			req.Likelihood != p.Likelihood || !req.Day.Equal(p.Day) {
+			return errors.New("advisory_published canonical_body mismatch")
+		}
+		view := AdvisoryView{
+			AdvisoryID:   p.AdvisoryID,
+			Package:      p.Package,
+			Ranges:       p.Ranges,
+			Severity:     p.Severity,
+			Likelihood:   p.Likelihood,
+			PublishedDay: p.Day,
+			ExploitedDay: nil,
+		}
+		return checkResp(struct {
+			Advisory AdvisoryView `json:"advisory"`
+		}{Advisory: view})
+
+	case "advisory_exploited":
+		p := ev.AdvisoryExploited
+		if rec.CallerID != "feed" || rec.Path != "/advisories/"+p.AdvisoryID+"/exploited" || rec.Status != http.StatusOK {
+			return errors.New("inconsistent advisory_exploited idempotency metadata")
+		}
+		req, err := parseExploitedRequest(bodyVal)
+		if err != nil || !req.Day.Equal(p.Day) {
+			return errors.New("advisory_exploited canonical_body mismatch")
+		}
+		adv, ok := sim.Advisories[p.AdvisoryID]
+		if !ok {
+			return errors.New("advisory_exploited references unknown advisory")
+		}
+		view := sim.advisoryView(adv)
+		view.ExploitedDay = p.Day.Ptr()
+		return checkResp(struct {
+			Advisory AdvisoryView `json:"advisory"`
+		}{Advisory: view})
+
+	case "scan_reported":
+		p := ev.ScanReported
+		if rec.CallerID != "scanner" || rec.Path != "/deployments/"+p.DeploymentID+"/scans" || rec.Status != http.StatusOK {
+			return errors.New("inconsistent scan_reported idempotency metadata")
+		}
+		req, err := parseScanRequest(bodyVal)
+		if err != nil || !req.Day.Equal(p.Day) || len(req.Packages) != len(p.Packages) {
+			return errors.New("scan_reported canonical_body mismatch")
+		}
+		sortedReq := make([]InstalledPackage, len(req.Packages))
+		for i, sp := range req.Packages {
+			sortedReq[i] = InstalledPackage{Package: sp.Package, Version: sp.Version.String()}
+		}
+		sort.Slice(sortedReq, func(i, j int) bool { return sortedReq[i].Package < sortedReq[j].Package })
+		sortedEv := make([]InstalledPackage, len(p.Packages))
+		copy(sortedEv, p.Packages)
+		sort.Slice(sortedEv, func(i, j int) bool { return sortedEv[i].Package < sortedEv[j].Package })
+		for i := range sortedReq {
+			if sortedReq[i] != sortedEv[i] {
+				return errors.New("scan_reported packages mismatch")
+			}
+		}
+		dep, ok := sim.Deployments[p.DeploymentID]
+		if !ok {
+			return errors.New("scan_reported references unknown deployment")
+		}
+		win := make([]int, len(dep.Windows))
+		copy(win, dep.Windows)
+		view := DeploymentView{
+			DeploymentID: dep.DeploymentID,
+			TeamID:       dep.TeamID,
+			Criticality:  dep.Criticality,
+			Windows:      win,
+			Packages:     sortedEv,
+			LastScanDay:  p.Day.Ptr(),
+		}
+		return checkResp(struct {
+			Deployment DeploymentView `json:"deployment"`
+		}{Deployment: view})
+
+	case "deployment_changed":
+		p := ev.DeploymentChanged
+		if rec.CallerID != "ops" || rec.Path != "/deployments/"+p.DeploymentID+"/changes" || rec.Status != http.StatusOK {
+			return errors.New("inconsistent deployment_changed idempotency metadata")
+		}
+		req, err := parseChangeRequest(bodyVal)
+		if err != nil || !req.Day.Equal(p.Day) {
+			return errors.New("deployment_changed canonical_body mismatch")
+		}
+		if (req.Criticality == nil) != (p.Criticality == nil) || (req.Criticality != nil && *req.Criticality != *p.Criticality) {
+			return errors.New("deployment_changed criticality mismatch")
+		}
+		if (req.Windows == nil) != (p.Windows == nil) || !intsEqual(req.Windows, p.Windows) {
+			return errors.New("deployment_changed windows mismatch")
+		}
+		dep, ok := sim.Deployments[p.DeploymentID]
+		if !ok {
+			return errors.New("deployment_changed references unknown deployment")
+		}
+		view := sim.deploymentView(dep)
+		if p.Criticality != nil {
+			view.Criticality = *p.Criticality
+		}
+		if p.Windows != nil {
+			win := make([]int, len(p.Windows))
+			copy(win, p.Windows)
+			view.Windows = win
+		}
+		return checkResp(struct {
+			Deployment DeploymentView `json:"deployment"`
+		}{Deployment: view})
+
+	case "plan_created":
+		p := ev.PlanCreated
+		if rec.CallerID != "ops" || rec.Path != "/plans" || rec.Status != http.StatusCreated {
+			return errors.New("inconsistent plan_created idempotency metadata")
+		}
+		req, err := parsePlanRequest(bodyVal)
+		if err != nil || !req.Day.Equal(p.Day) || req.Slots != p.Slots {
+			return errors.New("plan_created canonical_body mismatch")
+		}
+		return checkResp(struct {
+			Plan *Plan `json:"plan"`
+		}{Plan: p})
+
+	case "idempotency_recorded":
+		return validateImportedRefusal(sim, rec, bodyVal, respVal)
+
+	default:
+		return fmt.Errorf("unexpected event type %q", ev.Type)
+	}
+}
+
+func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal, respVal *jval) error {
+	var wantStatus int
+	var wantCode string
+
+	segs := strings.Split(strings.TrimPrefix(rec.Path, "/"), "/")
+	switch {
+	case rec.Path == "/tokens":
+		if rec.CallerID != "ops" {
+			return errors.New("refusal caller mismatch for /tokens")
+		}
+		req, err := parseTokenRequest(bodyVal)
+		if err != nil {
+			return err
+		}
+		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
+			wantStatus, wantCode = http.StatusConflict, "stale_time"
+		} else if req.TeamID != "" && !sim.Teams[req.TeamID] {
+			wantStatus, wantCode = http.StatusNotFound, "not_found"
+		} else if sim.SeenTokens[req.Token] {
+			wantStatus, wantCode = http.StatusConflict, "token_taken"
+		} else {
+			return errors.New("recorded refusal for /tokens would not have been refused")
+		}
+
+	case rec.Path == "/releases":
+		if rec.CallerID != "feed" {
+			return errors.New("refusal caller mismatch for /releases")
+		}
+		req, err := parseReleaseRequest(bodyVal)
+		if err != nil {
+			return err
+		}
+		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
+			wantStatus, wantCode = http.StatusConflict, "stale_time"
+		} else if _, exists := sim.Releases[req.Package][req.Version]; exists {
+			wantStatus, wantCode = http.StatusConflict, "already_released"
+		} else {
+			return errors.New("recorded refusal for /releases would not have been refused")
+		}
+
+	case rec.Path == "/advisories":
+		if rec.CallerID != "feed" {
+			return errors.New("refusal caller mismatch for /advisories")
+		}
+		req, err := parseAdvisoryRequest(bodyVal)
+		if err != nil {
+			return err
+		}
+		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
+			wantStatus, wantCode = http.StatusConflict, "stale_time"
+		} else if _, exists := sim.Advisories[req.AdvisoryID]; exists {
+			wantStatus, wantCode = http.StatusConflict, "already_exists"
+		} else {
+			return errors.New("recorded refusal for /advisories would not have been refused")
+		}
+
+	case len(segs) == 3 && segs[0] == "advisories" && segs[2] == "exploited":
+		if rec.CallerID != "feed" {
+			return errors.New("refusal caller mismatch for /advisories/{id}/exploited")
+		}
+		adv, ok := sim.Advisories[segs[1]]
+		if !ok {
+			return errors.New("refusal references unknown advisory_id in path")
+		}
+		req, err := parseExploitedRequest(bodyVal)
+		if err != nil {
+			return err
+		}
+		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
+			wantStatus, wantCode = http.StatusConflict, "stale_time"
+		} else if adv.ExploitedDay != nil {
+			wantStatus, wantCode = http.StatusConflict, "already_exploited"
+		} else {
+			return errors.New("recorded refusal for /advisories/{id}/exploited would not have been refused")
+		}
+
+	case len(segs) == 3 && segs[0] == "deployments" && segs[2] == "scans":
+		if rec.CallerID != "scanner" {
+			return errors.New("refusal caller mismatch for /deployments/{id}/scans")
+		}
+		if _, ok := sim.Deployments[segs[1]]; !ok {
+			return errors.New("refusal references unknown deployment_id in path")
+		}
+		req, err := parseScanRequest(bodyVal)
+		if err != nil {
+			return err
+		}
+		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
+			wantStatus, wantCode = http.StatusConflict, "stale_time"
+		} else {
+			hasUnknown := false
+			for _, sp := range req.Packages {
+				if _, released := sim.Releases[sp.Package][sp.Version]; !released {
+					hasUnknown = true
+					break
+				}
+			}
+			if !hasUnknown {
+				return errors.New("recorded refusal for /deployments/{id}/scans would not have been refused")
+			}
+			wantStatus, wantCode = http.StatusConflict, "unknown_release"
+		}
+
+	case len(segs) == 3 && segs[0] == "deployments" && segs[2] == "changes":
+		if rec.CallerID != "ops" {
+			return errors.New("refusal caller mismatch for /deployments/{id}/changes")
+		}
+		if _, ok := sim.Deployments[segs[1]]; !ok {
+			return errors.New("refusal references unknown deployment_id in path")
+		}
+		req, err := parseChangeRequest(bodyVal)
+		if err != nil {
+			return err
+		}
+		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
+			wantStatus, wantCode = http.StatusConflict, "stale_time"
+		} else {
+			return errors.New("recorded refusal for /deployments/{id}/changes would not have been refused")
+		}
+
+	case rec.Path == "/plans":
+		if rec.CallerID != "ops" {
+			return errors.New("refusal caller mismatch for /plans")
+		}
+		req, err := parsePlanRequest(bodyVal)
+		if err != nil {
+			return err
+		}
+		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
+			wantStatus, wantCode = http.StatusConflict, "stale_time"
+		} else if _, exists := sim.Plans[req.Day.String()]; exists {
+			wantStatus, wantCode = http.StatusConflict, "already_planned"
+		} else {
+			return errors.New("recorded refusal for /plans would not have been refused")
+		}
+
+	default:
+		return fmt.Errorf("invalid path %q in recorded refusal", rec.Path)
+	}
+
+	if rec.Status != wantStatus {
+		return fmt.Errorf("refusal status %d does not match expected %d", rec.Status, wantStatus)
+	}
+	errRoot, err := requireObject(respVal, map[string]bool{"error": true})
+	if err != nil {
+		return errors.New("refusal response_json must be an error object")
+	}
+	errObj, err := requireObject(errRoot["error"], map[string]bool{"code": true, "message": true})
+	if err != nil {
+		return errors.New("refusal response_json.error must have exact keys code and message")
+	}
+	code, err := requireString(errObj, "code")
+	if err != nil || code != wantCode {
+		return fmt.Errorf("refusal error code %q does not match expected %q", code, wantCode)
+	}
+	msg, err := requireString(errObj, "message")
+	if err != nil || strings.TrimSpace(msg) == "" {
+		return errors.New("refusal error message must be non-empty")
 	}
 	return nil
 }
@@ -979,7 +1397,7 @@ func parseImportEvent(v *jval) (Event, error) {
 		if err != nil {
 			return Event{}, err
 		}
-		day, err := requireInt64(po, "day", 0, 0, false)
+		day, err := requireDay(po, "day")
 		if err != nil {
 			return Event{}, err
 		}
@@ -1013,7 +1431,7 @@ func parseImportEvent(v *jval) (Event, error) {
 		if err != nil {
 			return Event{}, err
 		}
-		day, err := requireInt64(po, "day", 0, 0, false)
+		day, err := requireDay(po, "day")
 		if err != nil {
 			return Event{}, err
 		}
@@ -1074,7 +1492,7 @@ func parseImportEvent(v *jval) (Event, error) {
 		if err != nil {
 			return Event{}, err
 		}
-		day, err := requireInt64(po, "day", 0, 0, false)
+		day, err := requireDay(po, "day")
 		if err != nil {
 			return Event{}, err
 		}
@@ -1122,7 +1540,7 @@ func parseImportEvent(v *jval) (Event, error) {
 		if err != nil {
 			return Event{}, err
 		}
-		day, err := requireInt64(po, "day", 0, 0, false)
+		day, err := requireDay(po, "day")
 		if err != nil {
 			return Event{}, err
 		}

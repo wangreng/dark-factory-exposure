@@ -18,6 +18,7 @@ var (
 	idRegex      = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
 	versionRegex = regexp.MustCompile(`^(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})\.(0|[1-9][0-9]{0,8})$`)
 	strictIntReg = regexp.MustCompile(`^(0|-?[1-9][0-9]*)$`)
+	nonNegIntReg = regexp.MustCompile(`^(0|[1-9][0-9]*)$`)
 	posIntReg    = regexp.MustCompile(`^[1-9][0-9]*$`)
 )
 
@@ -257,6 +258,17 @@ func parseStrictInt64(v *jval, field string) (int64, error) {
 	return n, nil
 }
 
+func requireDay(obj map[string]*jval, key string) (Day, error) {
+	v, ok := obj[key]
+	if !ok {
+		return Day{}, fmt.Errorf("missing field %q", key)
+	}
+	if v == nil || v.kind != jNumber {
+		return Day{}, fmt.Errorf("field %q must be an integer", key)
+	}
+	return ParseDayString(v.num)
+}
+
 func requireInt64(obj map[string]*jval, key string, min, max int64, hasMax bool) (int64, error) {
 	v, ok := obj[key]
 	if !ok {
@@ -378,7 +390,7 @@ type TokenRequest struct {
 	Role   string // "feed" or "scanner", or ""
 	TeamID string // team id, or ""
 	Token  string
-	Day    int64
+	Day    Day
 }
 
 func parseTokenRequest(v *jval) (TokenRequest, error) {
@@ -395,7 +407,7 @@ func parseTokenRequest(v *jval) (TokenRequest, error) {
 	if err != nil {
 		return TokenRequest{}, err
 	}
-	day, err := requireInt64(obj, "day", 0, 0, false)
+	day, err := requireDay(obj, "day")
 	if err != nil {
 		return TokenRequest{}, err
 	}
@@ -427,7 +439,7 @@ func parseTokenRequest(v *jval) (TokenRequest, error) {
 type ReleaseRequest struct {
 	Package string
 	Version Version
-	Day     int64
+	Day     Day
 }
 
 func parseReleaseRequest(v *jval) (ReleaseRequest, error) {
@@ -447,7 +459,7 @@ func parseReleaseRequest(v *jval) (ReleaseRequest, error) {
 	if err != nil {
 		return ReleaseRequest{}, err
 	}
-	day, err := requireInt64(obj, "day", 0, 0, false)
+	day, err := requireDay(obj, "day")
 	if err != nil {
 		return ReleaseRequest{}, err
 	}
@@ -460,7 +472,7 @@ type AdvisoryRequest struct {
 	Ranges     []Range
 	Severity   int
 	Likelihood int
-	Day        int64
+	Day        Day
 }
 
 func parseAdvisoryRequest(v *jval) (AdvisoryRequest, error) {
@@ -506,7 +518,7 @@ func parseAdvisoryRequest(v *jval) (AdvisoryRequest, error) {
 	if err != nil {
 		return AdvisoryRequest{}, err
 	}
-	day, err := requireInt64(obj, "day", 0, 0, false)
+	day, err := requireDay(obj, "day")
 	if err != nil {
 		return AdvisoryRequest{}, err
 	}
@@ -521,7 +533,7 @@ func parseAdvisoryRequest(v *jval) (AdvisoryRequest, error) {
 }
 
 type ExploitedRequest struct {
-	Day int64
+	Day Day
 }
 
 func parseExploitedRequest(v *jval) (ExploitedRequest, error) {
@@ -529,7 +541,7 @@ func parseExploitedRequest(v *jval) (ExploitedRequest, error) {
 	if err != nil {
 		return ExploitedRequest{}, err
 	}
-	day, err := requireInt64(obj, "day", 0, 0, false)
+	day, err := requireDay(obj, "day")
 	if err != nil {
 		return ExploitedRequest{}, err
 	}
@@ -542,7 +554,7 @@ type ScanPackage struct {
 }
 
 type ScanRequest struct {
-	Day      int64
+	Day      Day
 	Packages []ScanPackage
 }
 
@@ -554,7 +566,7 @@ func parseScanRequest(v *jval) (ScanRequest, error) {
 	if err != nil {
 		return ScanRequest{}, err
 	}
-	day, err := requireInt64(obj, "day", 0, 0, false)
+	day, err := requireDay(obj, "day")
 	if err != nil {
 		return ScanRequest{}, err
 	}
@@ -587,7 +599,7 @@ func parseScanRequest(v *jval) (ScanRequest, error) {
 }
 
 type ChangeRequest struct {
-	Day         int64
+	Day         Day
 	Criticality *int
 	Windows     []int // nil if not supplied
 }
@@ -601,7 +613,7 @@ func parseChangeRequest(v *jval) (ChangeRequest, error) {
 	if err != nil {
 		return ChangeRequest{}, err
 	}
-	day, err := requireInt64(obj, "day", 0, 0, false)
+	day, err := requireDay(obj, "day")
 	if err != nil {
 		return ChangeRequest{}, err
 	}
@@ -630,7 +642,7 @@ func parseChangeRequest(v *jval) (ChangeRequest, error) {
 }
 
 type PlanRequest struct {
-	Day   int64
+	Day   Day
 	Slots int
 }
 
@@ -642,7 +654,7 @@ func parsePlanRequest(v *jval) (PlanRequest, error) {
 	if err != nil {
 		return PlanRequest{}, err
 	}
-	day, err := requireInt64(obj, "day", 0, 0, false)
+	day, err := requireDay(obj, "day")
 	if err != nil {
 		return PlanRequest{}, err
 	}
