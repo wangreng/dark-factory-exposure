@@ -6,7 +6,7 @@ A small, general-purpose software factory in Band Desktop: three LLM seats with 
 
 | Seat | Harness | Model | Effort | Owns | Never does |
 |---|---|---|---|---|---|
-| **Lead** | Antigravity | `gemini-4-neon` | high | Scope, the brief per stage, `design.md` for UI stages, splitting work into board items, deciding escalations, the final wrap-up | Writes product code, accepts work |
+| **Lead** | Antigravity | `gemini-4-neon` | high | Scope, the brief per stage, `design.md` for UI stages, splitting work into board items, deciding escalations, the final wrap-up | Writes product code, final-accepts work or closes a stage (it may post a *provisional* verdict as stand-in, §6) |
 | **Builder** | Antigravity | `gemini-4-neon` | high | Everything that touches the machine: code, build files, tests, commits, one revision per handoff | Sets scope, declares anything done |
 | **Reviewer** | Codex | `gpt-6.1-terra` | high | The verdict on every handoff, its own edge-case probes, the rejection count, declaring a stage done | Changes code or commits |
 | **Rooster** | script (`factory/rooster/rooster.py`) | none | none | Fixed-format timing signals; auto-restart of a crashed seat runtime | Reads files, judges, assigns, gives instructions |
@@ -56,7 +56,15 @@ Everything in the mandates is problem-agnostic: they name roles, commands and ev
 | 4 | 13:45:17 → 14:04:30 | 19 min | 2 | 0 |
 | **Total** | first → last seat message 11:35:56 → 14:05:09 | **2 h 29 min** | 8 | 6 |
 
-Room volume: 3,864 events (Builder 429 tool calls, Reviewer 490, Lead 205; 46 text messages between seats; 2 Rooster signals; 1 human message).
+Room volume: 3,864 events. Per seat, as an **activity proxy only (event counts, not token cost)**:
+
+| Seat | All room events | Tool calls | Text messages |
+|---|---|---|---|
+| Builder | 1,673 | 429 | 17 |
+| Reviewer | 1,145 | 490 | 19 |
+| Lead | 1,043 | 205 | 10 |
+| Rooster | 2 | 0 | 2 |
+| Human (dispatch) | 1 | 0 | 1 |
 
 **Model spend.**
 
