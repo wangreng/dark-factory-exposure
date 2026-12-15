@@ -1,0 +1,15 @@
+{
+  "workspace": "/data/home",
+  "sessions": 1,
+  "models": {
+    "gpt-6.1-terra": {
+      "input": 452201,
+      "cache_write": 0,
+      "cache_read": 55165707,
+      "output": 66377,
+      "first": "2026-12-15T11:36:10.761Z",
+      "last": "2026-12-15T14:05:15.845Z",
+      "sessions": 1
+    }
+  }
+}
