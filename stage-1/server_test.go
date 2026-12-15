@@ -773,13 +773,16 @@ func TestCorruptedImportIdempotencyRejected(t *testing.T) {
 		doc.Events[1].Idempotency.CanonicalBody = `{"day":2,"package":"a","version":"1.0.0"}`
 	})
 
-	// 6. Tampered refusal status & code
+	// 6. Tampered refusal status, code, and message (exact repro from review-1-d1d75a7.md)
 	mutateAndExpect422("corrupted refusal status", func(doc *ExportDocument) {
 		doc.Events[2].Idempotency.Status = 599
 		doc.Events[2].Idempotency.ResponseJSON = json.RawMessage(`{"corrupted":true}`)
 	})
 	mutateAndExpect422("corrupted refusal code", func(doc *ExportDocument) {
-		doc.Events[2].Idempotency.ResponseJSON = json.RawMessage(`{"error":{"code":"already_released","message":"wrong"}}`)
+		doc.Events[2].Idempotency.ResponseJSON = json.RawMessage(`{"error":{"code":"already_released","message":"package version already released"}}`)
+	})
+	mutateAndExpect422("corrupted refusal message", func(doc *ExportDocument) {
+		doc.Events[2].Idempotency.ResponseJSON = json.RawMessage(`{"error":{"code":"stale_time","message":"changed by corruption"}}`)
 	})
 
 	// 7. Forged refusal for a request that would NOT have been refused
@@ -792,23 +795,48 @@ func TestCorruptedImportIdempotencyRejected(t *testing.T) {
 				Path:          "/releases",
 				CanonicalBody: `{"day":5,"package":"b","version":"1.0.0"}`,
 				Status:        409,
-				ResponseJSON:  json.RawMessage(`{"error":{"code":"stale_time","message":"fake"}}`),
+				ResponseJSON:  json.RawMessage(`{"error":{"code":"stale_time","message":"day is older than highest accepted day"}}`),
 			},
 		})
 	})
 
-	// Verify state was NOT changed by any rejected import: original retry with key k still returns 201!
+	// Verify state was NOT changed by any rejected import: original retries still return exact original bodies!
 	resp, retryBody := env.req("POST", "/releases", "f", "k", `{"package":"a","version":"1.0.0","day":1}`)
 	env.mustStatus(resp, retryBody, http.StatusCreated)
 	if !bytes.Equal(retryBody, relOrig) {
 		t.Fatalf("original retry changed after rejected imports:\ngot:  %s\nwant: %s", string(retryBody), string(relOrig))
 	}
+	resp, staleRetry := env.req("POST", "/releases", "f", "k-stale", `{"package":"a","version":"2.0.0","day":0}`)
+	env.mustErrorCode(resp, staleRetry, http.StatusConflict, "stale_time")
+	if !bytes.Equal(staleRetry, staleOrig) {
+		t.Fatalf("original refusal changed after rejected imports:\ngot:  %s\nwant: %s", string(staleRetry), string(staleOrig))
+	}
 
-	// Verify unmodified export still imports cleanly with 204!
+	// Verify unmodified export imports cleanly with 204 AND preserves exact response bytes (including field order) across import + restart!
 	resp, b = env.req("POST", "/_test/import", "", "", string(expRaw))
 	env.mustStatus(resp, b, http.StatusNoContent)
 	resp, retryBody = env.req("POST", "/releases", "f", "k", `{"package":"a","version":"1.0.0","day":1}`)
 	env.mustStatus(resp, retryBody, http.StatusCreated)
+	if !bytes.Equal(retryBody, relOrig) {
+		t.Fatalf("response bytes changed after valid import:\ngot:  %s\nwant: %s", string(retryBody), string(relOrig))
+	}
+	resp, staleRetry = env.req("POST", "/releases", "f", "k-stale", `{"package":"a","version":"2.0.0","day":0}`)
+	env.mustErrorCode(resp, staleRetry, http.StatusConflict, "stale_time")
+	if !bytes.Equal(staleRetry, staleOrig) {
+		t.Fatalf("refusal response bytes changed after valid import:\ngot:  %s\nwant: %s", string(staleRetry), string(staleOrig))
+	}
+
+	env.restart()
+	resp, retryBody = env.req("POST", "/releases", "f", "k", `{"package":"a","version":"1.0.0","day":1}`)
+	env.mustStatus(resp, retryBody, http.StatusCreated)
+	if !bytes.Equal(retryBody, relOrig) {
+		t.Fatalf("response bytes changed after import+restart:\ngot:  %s\nwant: %s", string(retryBody), string(relOrig))
+	}
+	resp, staleRetry = env.req("POST", "/releases", "f", "k-stale", `{"package":"a","version":"2.0.0","day":0}`)
+	env.mustErrorCode(resp, staleRetry, http.StatusConflict, "stale_time")
+	if !bytes.Equal(staleRetry, staleOrig) {
+		t.Fatalf("refusal response bytes changed after import+restart:\ngot:  %s\nwant: %s", string(staleRetry), string(staleOrig))
+	}
 }
 
 func TestArbitraryPrecisionDayAndFixByNoOverflow(t *testing.T) {

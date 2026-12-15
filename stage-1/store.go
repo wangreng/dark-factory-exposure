@@ -902,6 +902,8 @@ func validateImportedEventIdempotency(sim *State, ev Event) error {
 		if gotRespCanon != wantCanon {
 			return errors.New("response_json does not match event state")
 		}
+		// Preserve exact original service response bytes (field order and formatting).
+		rec.ResponseJSON = json.RawMessage(b)
 		return nil
 	}
 
@@ -996,12 +998,9 @@ func validateImportedEventIdempotency(sim *State, ev Event) error {
 			sortedReq[i] = InstalledPackage{Package: sp.Package, Version: sp.Version.String()}
 		}
 		sort.Slice(sortedReq, func(i, j int) bool { return sortedReq[i].Package < sortedReq[j].Package })
-		sortedEv := make([]InstalledPackage, len(p.Packages))
-		copy(sortedEv, p.Packages)
-		sort.Slice(sortedEv, func(i, j int) bool { return sortedEv[i].Package < sortedEv[j].Package })
 		for i := range sortedReq {
-			if sortedReq[i] != sortedEv[i] {
-				return errors.New("scan_reported packages mismatch")
+			if sortedReq[i] != p.Packages[i] {
+				return errors.New("scan_reported packages mismatch or unsorted")
 			}
 		}
 		dep, ok := sim.Deployments[p.DeploymentID]
@@ -1015,7 +1014,7 @@ func validateImportedEventIdempotency(sim *State, ev Event) error {
 			TeamID:       dep.TeamID,
 			Criticality:  dep.Criticality,
 			Windows:      win,
-			Packages:     sortedEv,
+			Packages:     p.Packages,
 			LastScanDay:  p.Day.Ptr(),
 		}
 		return checkResp(struct {
@@ -1063,21 +1062,31 @@ func validateImportedEventIdempotency(sim *State, ev Event) error {
 		if err != nil || !req.Day.Equal(p.Day) || req.Slots != p.Slots {
 			return errors.New("plan_created canonical_body mismatch")
 		}
+		expectedUpgrades := sim.computePlan(p.Day, p.Slots)
+		if len(p.Upgrades) != len(expectedUpgrades) {
+			return errors.New("plan_created upgrades do not match deterministic planner output")
+		}
+		for i := range p.Upgrades {
+			if p.Upgrades[i] != expectedUpgrades[i] {
+				return errors.New("plan_created upgrades do not match deterministic planner output")
+			}
+		}
 		return checkResp(struct {
 			Plan *Plan `json:"plan"`
 		}{Plan: p})
 
 	case "idempotency_recorded":
-		return validateImportedRefusal(sim, rec, bodyVal, respVal)
+		return validateImportedRefusal(sim, rec, bodyVal, gotRespCanon)
 
 	default:
 		return fmt.Errorf("unexpected event type %q", ev.Type)
 	}
 }
 
-func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal, respVal *jval) error {
+func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal *jval, gotRespCanon string) error {
 	var wantStatus int
 	var wantCode string
+	var wantMsg string
 
 	segs := strings.Split(strings.TrimPrefix(rec.Path, "/"), "/")
 	switch {
@@ -1090,11 +1099,11 @@ func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal, respVa
 			return err
 		}
 		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
-			wantStatus, wantCode = http.StatusConflict, "stale_time"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "stale_time", errMsgStaleTime
 		} else if req.TeamID != "" && !sim.Teams[req.TeamID] {
-			wantStatus, wantCode = http.StatusNotFound, "not_found"
+			wantStatus, wantCode, wantMsg = http.StatusNotFound, "not_found", errMsgUnknownTeam
 		} else if sim.SeenTokens[req.Token] {
-			wantStatus, wantCode = http.StatusConflict, "token_taken"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "token_taken", errMsgTokenTaken
 		} else {
 			return errors.New("recorded refusal for /tokens would not have been refused")
 		}
@@ -1108,9 +1117,9 @@ func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal, respVa
 			return err
 		}
 		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
-			wantStatus, wantCode = http.StatusConflict, "stale_time"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "stale_time", errMsgStaleTime
 		} else if _, exists := sim.Releases[req.Package][req.Version]; exists {
-			wantStatus, wantCode = http.StatusConflict, "already_released"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "already_released", errMsgAlreadyReleased
 		} else {
 			return errors.New("recorded refusal for /releases would not have been refused")
 		}
@@ -1124,9 +1133,9 @@ func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal, respVa
 			return err
 		}
 		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
-			wantStatus, wantCode = http.StatusConflict, "stale_time"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "stale_time", errMsgStaleTime
 		} else if _, exists := sim.Advisories[req.AdvisoryID]; exists {
-			wantStatus, wantCode = http.StatusConflict, "already_exists"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "already_exists", errMsgAlreadyExists
 		} else {
 			return errors.New("recorded refusal for /advisories would not have been refused")
 		}
@@ -1144,9 +1153,9 @@ func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal, respVa
 			return err
 		}
 		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
-			wantStatus, wantCode = http.StatusConflict, "stale_time"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "stale_time", errMsgStaleTime
 		} else if adv.ExploitedDay != nil {
-			wantStatus, wantCode = http.StatusConflict, "already_exploited"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "already_exploited", errMsgAlreadyExploited
 		} else {
 			return errors.New("recorded refusal for /advisories/{id}/exploited would not have been refused")
 		}
@@ -1163,7 +1172,7 @@ func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal, respVa
 			return err
 		}
 		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
-			wantStatus, wantCode = http.StatusConflict, "stale_time"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "stale_time", errMsgStaleTime
 		} else {
 			hasUnknown := false
 			for _, sp := range req.Packages {
@@ -1175,7 +1184,7 @@ func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal, respVa
 			if !hasUnknown {
 				return errors.New("recorded refusal for /deployments/{id}/scans would not have been refused")
 			}
-			wantStatus, wantCode = http.StatusConflict, "unknown_release"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "unknown_release", errMsgUnknownRelease
 		}
 
 	case len(segs) == 3 && segs[0] == "deployments" && segs[2] == "changes":
@@ -1190,7 +1199,7 @@ func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal, respVa
 			return err
 		}
 		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
-			wantStatus, wantCode = http.StatusConflict, "stale_time"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "stale_time", errMsgStaleTime
 		} else {
 			return errors.New("recorded refusal for /deployments/{id}/changes would not have been refused")
 		}
@@ -1204,9 +1213,9 @@ func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal, respVa
 			return err
 		}
 		if req.Day.Cmp(sim.HighestAcceptedDay) < 0 {
-			wantStatus, wantCode = http.StatusConflict, "stale_time"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "stale_time", errMsgStaleTime
 		} else if _, exists := sim.Plans[req.Day.String()]; exists {
-			wantStatus, wantCode = http.StatusConflict, "already_planned"
+			wantStatus, wantCode, wantMsg = http.StatusConflict, "already_planned", errMsgAlreadyPlanned
 		} else {
 			return errors.New("recorded refusal for /plans would not have been refused")
 		}
@@ -1218,22 +1227,16 @@ func validateImportedRefusal(sim *State, rec *IdempotencyRecord, bodyVal, respVa
 	if rec.Status != wantStatus {
 		return fmt.Errorf("refusal status %d does not match expected %d", rec.Status, wantStatus)
 	}
-	errRoot, err := requireObject(respVal, map[string]bool{"error": true})
+	expectedResp := makeErrorJSON(wantCode, wantMsg)
+	wantCanon, err := canonicalizeJSONBytes(expectedResp)
 	if err != nil {
-		return errors.New("refusal response_json must be an error object")
+		return err
 	}
-	errObj, err := requireObject(errRoot["error"], map[string]bool{"code": true, "message": true})
-	if err != nil {
-		return errors.New("refusal response_json.error must have exact keys code and message")
+	if gotRespCanon != wantCanon {
+		return errors.New("refusal response_json does not match expected refusal response")
 	}
-	code, err := requireString(errObj, "code")
-	if err != nil || code != wantCode {
-		return fmt.Errorf("refusal error code %q does not match expected %q", code, wantCode)
-	}
-	msg, err := requireString(errObj, "message")
-	if err != nil || strings.TrimSpace(msg) == "" {
-		return errors.New("refusal error message must be non-empty")
-	}
+	// Preserve exact original refusal response bytes.
+	rec.ResponseJSON = expectedResp
 	return nil
 }
 

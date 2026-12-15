@@ -373,16 +373,16 @@ func (s *Server) handlePostTokens(w http.ResponseWriter, r *http.Request) {
 	}
 	// 6. stale_time
 	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", errMsgStaleTime)
 		return
 	}
 	// 7. Domain state checks
 	if req.TeamID != "" && !s.store.state.Teams[req.TeamID] {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusNotFound, "not_found", "unknown team_id")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusNotFound, "not_found", errMsgUnknownTeam)
 		return
 	}
 	if s.store.state.SeenTokens[req.Token] {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "token_taken", "token already used")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "token_taken", errMsgTokenTaken)
 		return
 	}
 
@@ -473,12 +473,12 @@ func (s *Server) handlePostReleases(w http.ResponseWriter, r *http.Request) {
 	}
 	// 6. stale_time
 	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", errMsgStaleTime)
 		return
 	}
 	// 7. Domain checks
 	if _, exists := s.store.state.Releases[req.Package][req.Version]; exists {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_released", "package version already released")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_released", errMsgAlreadyReleased)
 		return
 	}
 
@@ -558,12 +558,12 @@ func (s *Server) handlePostAdvisories(w http.ResponseWriter, r *http.Request) {
 	}
 	// 6. stale_time
 	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", errMsgStaleTime)
 		return
 	}
 	// 7. Domain checks
 	if _, exists := s.store.state.Advisories[req.AdvisoryID]; exists {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_exists", "advisory_id already exists")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_exists", errMsgAlreadyExists)
 		return
 	}
 
@@ -659,12 +659,12 @@ func (s *Server) handlePostAdvisoryExploited(w http.ResponseWriter, r *http.Requ
 	}
 	// 6. stale_time
 	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", errMsgStaleTime)
 		return
 	}
 	// 7. Domain checks
 	if adv.ExploitedDay != nil {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_exploited", "advisory already flagged exploited")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_exploited", errMsgAlreadyExploited)
 		return
 	}
 
@@ -749,14 +749,14 @@ func (s *Server) handlePostDeploymentScans(w http.ResponseWriter, r *http.Reques
 	}
 	// 6. stale_time
 	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", errMsgStaleTime)
 		return
 	}
 	// 7. Domain checks: all packages must be released
 	installed := make([]InstalledPackage, 0, len(req.Packages))
 	for _, sp := range req.Packages {
 		if _, released := s.store.state.Releases[sp.Package][sp.Version]; !released {
-			s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "unknown_release", "package version has not been released")
+			s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "unknown_release", errMsgUnknownRelease)
 			return
 		}
 		installed = append(installed, InstalledPackage{Package: sp.Package, Version: sp.Version.String()})
@@ -855,7 +855,7 @@ func (s *Server) handlePostDeploymentChanges(w http.ResponseWriter, r *http.Requ
 	}
 	// 6. stale_time
 	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", errMsgStaleTime)
 		return
 	}
 	// 7. Compute updated view
@@ -944,12 +944,12 @@ func (s *Server) handlePostPlans(w http.ResponseWriter, r *http.Request) {
 	}
 	// 6. stale_time
 	if req.Day.Cmp(s.store.state.HighestAcceptedDay) < 0 {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", errMsgStaleTime)
 		return
 	}
 	// 7. Domain checks
 	if _, exists := s.store.state.Plans[req.Day.String()]; exists {
-		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_planned", "plan already exists for day")
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_planned", errMsgAlreadyPlanned)
 		return
 	}
 

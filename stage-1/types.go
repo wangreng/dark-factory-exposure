@@ -11,6 +11,17 @@ import (
 
 const ExportSchema = "exposure-stage-1-v1"
 
+const (
+	errMsgStaleTime        = "day is older than highest accepted day"
+	errMsgUnknownTeam      = "unknown team_id"
+	errMsgTokenTaken       = "token already used"
+	errMsgAlreadyReleased  = "package version already released"
+	errMsgAlreadyExists    = "advisory_id already exists"
+	errMsgAlreadyExploited = "advisory already flagged exploited"
+	errMsgUnknownRelease   = "package version has not been released"
+	errMsgAlreadyPlanned   = "plan already exists for day"
+)
+
 var bigSeven = big.NewInt(7)
 
 // Day represents an exact arbitrary-precision non-negative integer day.
