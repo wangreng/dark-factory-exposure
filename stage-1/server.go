@@ -1,0 +1,1179 @@
+package main
+
+import (
+	"encoding/json"
+	"io"
+	"net/http"
+	"net/url"
+	"sort"
+	"strconv"
+	"strings"
+)
+
+const (
+	maxNormalBodyBytes = 8 << 20  // 8 MiB
+	maxImportBodyBytes = 64 << 20 // 64 MiB
+)
+
+type Server struct {
+	store *Store
+}
+
+func NewServer(store *Store) *Server {
+	return &Server{store: store}
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload []byte) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(status)
+	_, _ = w.Write(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, makeErrorJSON(code, message))
+}
+
+func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	ep := r.URL.EscapedPath()
+	if ep == "" || ep[0] != '/' {
+		writeError(w, http.StatusNotFound, "not_found", "unknown route")
+		return
+	}
+	rawSegs := strings.Split(ep[1:], "/")
+	segs := make([]string, len(rawSegs))
+	for i, seg := range rawSegs {
+		u, err := url.PathUnescape(seg)
+		if err != nil {
+			writeError(w, http.StatusNotFound, "not_found", "invalid path encoding")
+			return
+		}
+		segs[i] = u
+	}
+
+	switch len(segs) {
+	case 1:
+		switch segs[0] {
+		case "health":
+			if r.Method != http.MethodGet {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			writeJSON(w, http.StatusOK, []byte(`{"status":"ok"}`))
+			return
+		case "tokens":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			s.handlePostTokens(w, r)
+			return
+		case "releases":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			s.handlePostReleases(w, r)
+			return
+		case "advisories":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			s.handlePostAdvisories(w, r)
+			return
+		case "exposures":
+			if r.Method != http.MethodGet {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			s.handleGetExposures(w, r)
+			return
+		case "plans":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			s.handlePostPlans(w, r)
+			return
+		case "summary":
+			if r.Method != http.MethodGet {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			s.handleGetSummary(w, r)
+			return
+		}
+
+	case 2:
+		switch segs[0] {
+		case "_test":
+			switch segs[1] {
+			case "reset":
+				if r.Method != http.MethodPost {
+					writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+					return
+				}
+				s.handleTestReset(w, r)
+				return
+			case "export":
+				if r.Method != http.MethodGet {
+					writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+					return
+				}
+				s.handleTestExport(w, r)
+				return
+			case "import":
+				if r.Method != http.MethodPost {
+					writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+					return
+				}
+				s.handleTestImport(w, r)
+				return
+			}
+		case "advisories":
+			if r.Method != http.MethodGet {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			s.handleGetAdvisory(w, r, segs[1])
+			return
+		case "deployments":
+			if r.Method != http.MethodGet {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			s.handleGetDeployment(w, r, segs[1])
+			return
+		}
+
+	case 3:
+		switch {
+		case segs[0] == "advisories" && segs[2] == "exploited":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			s.handlePostAdvisoryExploited(w, r, segs[1])
+			return
+		case segs[0] == "deployments" && segs[2] == "scans":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			s.handlePostDeploymentScans(w, r, segs[1])
+			return
+		case segs[0] == "deployments" && segs[2] == "changes":
+			if r.Method != http.MethodPost {
+				writeError(w, http.StatusMethodNotAllowed, "method_not_allowed", "method not allowed")
+				return
+			}
+			s.handlePostDeploymentChanges(w, r, segs[1])
+			return
+		}
+	}
+
+	writeError(w, http.StatusNotFound, "not_found", "unknown route")
+}
+
+func readBodyLimited(r *http.Request, limit int64) ([]byte, error) {
+	if r.Body == nil {
+		return nil, io.EOF
+	}
+	defer r.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(r.Body, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > limit {
+		return nil, io.ErrUnexpectedEOF
+	}
+	return data, nil
+}
+
+// authenticateLocked resolves the Bearer token under st.mu (RLock or Lock).
+func (s *Server) authenticateLocked(r *http.Request) (Caller, bool) {
+	vals := r.Header.Values("Authorization")
+	if len(vals) != 1 {
+		return Caller{}, false
+	}
+	h := vals[0]
+	const prefix = "Bearer "
+	if !strings.HasPrefix(h, prefix) {
+		return Caller{}, false
+	}
+	tok := h[len(prefix):]
+	if tok == "" {
+		return Caller{}, false
+	}
+	caller, ok := s.store.state.ActiveTokens[tok]
+	return caller, ok
+}
+
+// checkIdempotencyLocked implements step 5. Returns (handled=true) if replayed or 409 reuse sent.
+func (s *Server) checkIdempotencyLocked(w http.ResponseWriter, caller Caller, key, path, canonicalBody string) bool {
+	rec, exists := s.store.state.Idempotency[IdempotencyKey{CallerID: caller.ID(), Key: key}]
+	if !exists {
+		return false
+	}
+	if rec.Path == path && rec.CanonicalBody == canonicalBody {
+		writeJSON(w, rec.Status, rec.ResponseJSON)
+		return true
+	}
+	writeError(w, http.StatusConflict, "idempotency_key_reuse", "idempotency key reused with different request")
+	return true
+}
+
+// recordRefusalLocked persists a step 6/7 refusal under the caller's idempotency key and writes it.
+func (s *Server) recordRefusalLocked(w http.ResponseWriter, caller Caller, key, path, canonicalBody string, status int, code, msg string) {
+	resp := makeErrorJSON(code, msg)
+	rec := &IdempotencyRecord{
+		CallerID:      caller.ID(),
+		Key:           key,
+		Path:          path,
+		CanonicalBody: canonicalBody,
+		Status:        status,
+		ResponseJSON:  resp,
+	}
+	ev := Event{
+		Type:        "idempotency_recorded",
+		Idempotency: rec,
+	}
+	if err := s.store.appendEventLocked(ev); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist event")
+		return
+	}
+	_ = s.store.state.applyEvent(ev, false)
+	writeJSON(w, status, resp)
+}
+
+// --- Test endpoints ---
+
+func (s *Server) handleTestReset(w http.ResponseWriter, r *http.Request) {
+	raw, readErr := readBodyLimited(r, maxNormalBodyBytes)
+	if readErr != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", "invalid request body")
+		return
+	}
+	v, err := parseStrictJSON(raw)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	rd, err := parseResetData(v)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+
+	ev := Event{Type: "reset", Reset: &rd}
+	if err := s.store.appendEventLocked(ev); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist reset")
+		return
+	}
+	_ = s.store.state.applyEvent(ev, false)
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleTestExport(w http.ResponseWriter, r *http.Request) {
+	s.store.mu.RLock()
+	events := make([]Event, len(s.store.state.EpochEvents))
+	copy(events, s.store.state.EpochEvents)
+	s.store.mu.RUnlock()
+
+	doc := ExportDocument{
+		Schema: ExportSchema,
+		Events: events,
+	}
+	b, err := json.Marshal(doc)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to marshal export")
+		return
+	}
+	writeJSON(w, http.StatusOK, b)
+}
+
+func (s *Server) handleTestImport(w http.ResponseWriter, r *http.Request) {
+	raw, readErr := readBodyLimited(r, maxImportBodyBytes)
+	if readErr != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", "invalid request body")
+		return
+	}
+	v, err := parseStrictJSON(raw)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	events, newState, err := parseAndValidateImport(v)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+
+	ev := Event{Type: "import", Import: events}
+	if err := s.store.appendEventLocked(ev); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist import")
+		return
+	}
+	s.store.state = newState
+	w.WriteHeader(http.StatusNoContent)
+}
+
+// --- Mutating API endpoints ---
+
+func (s *Server) handlePostTokens(w http.ResponseWriter, r *http.Request) {
+	raw, readErr := readBodyLimited(r, maxNormalBodyBytes)
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+
+	// 1. Token
+	caller, ok := s.authenticateLocked(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "missing or invalid token")
+		return
+	}
+	// 2. Role
+	if caller.Role != "ops" {
+		writeError(w, http.StatusForbidden, "forbidden", "ops role required")
+		return
+	}
+	// 3. Path IDs: none
+	// 4. Body & Idempotency-Key
+	idemKey, err := validateIdempotencyHeader(r.Header.Values("Idempotency-Key"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	if readErr != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", "invalid request body")
+		return
+	}
+	jv, err := parseStrictJSON(raw)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	req, err := parseTokenRequest(jv)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	canon := jv.canonical()
+	path := r.URL.Path
+
+	// 5. Repeated key
+	if s.checkIdempotencyLocked(w, caller, idemKey, path, canon) {
+		return
+	}
+	// 6. stale_time
+	if req.Day < s.store.state.HighestAcceptedDay {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		return
+	}
+	// 7. Domain state checks
+	if req.TeamID != "" && !s.store.state.Teams[req.TeamID] {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusNotFound, "not_found", "unknown team_id")
+		return
+	}
+	if s.store.state.SeenTokens[req.Token] {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "token_taken", "token already used")
+		return
+	}
+
+	type tokenResp struct {
+		Role   string `json:"role,omitempty"`
+		TeamID string `json:"team_id,omitempty"`
+		Day    int64  `json:"day"`
+	}
+	respBytes, _ := json.Marshal(struct {
+		Token tokenResp `json:"token"`
+	}{
+		Token: tokenResp{
+			Role:   req.Role,
+			TeamID: req.TeamID,
+			Day:    req.Day,
+		},
+	})
+
+	ev := Event{
+		Type: "token_rotated",
+		TokenRotated: &TokenRotatedPayload{
+			Role:   req.Role,
+			TeamID: req.TeamID,
+			Token:  req.Token,
+			Day:    req.Day,
+		},
+		Idempotency: &IdempotencyRecord{
+			CallerID:      caller.ID(),
+			Key:           idemKey,
+			Path:          path,
+			CanonicalBody: canon,
+			Status:        http.StatusOK,
+			ResponseJSON:  respBytes,
+		},
+	}
+	if err := s.store.appendEventLocked(ev); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist event")
+		return
+	}
+	_ = s.store.state.applyEvent(ev, false)
+	writeJSON(w, http.StatusOK, respBytes)
+}
+
+func (s *Server) handlePostReleases(w http.ResponseWriter, r *http.Request) {
+	raw, readErr := readBodyLimited(r, maxNormalBodyBytes)
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+
+	// 1. Token
+	caller, ok := s.authenticateLocked(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "missing or invalid token")
+		return
+	}
+	// 2. Role
+	if caller.Role != "feed" {
+		writeError(w, http.StatusForbidden, "forbidden", "feed role required")
+		return
+	}
+	// 3. Path IDs: none
+	// 4. Body & Idempotency-Key
+	idemKey, err := validateIdempotencyHeader(r.Header.Values("Idempotency-Key"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	if readErr != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", "invalid request body")
+		return
+	}
+	jv, err := parseStrictJSON(raw)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	req, err := parseReleaseRequest(jv)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	canon := jv.canonical()
+	path := r.URL.Path
+
+	// 5. Repeated key
+	if s.checkIdempotencyLocked(w, caller, idemKey, path, canon) {
+		return
+	}
+	// 6. stale_time
+	if req.Day < s.store.state.HighestAcceptedDay {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		return
+	}
+	// 7. Domain checks
+	if _, exists := s.store.state.Releases[req.Package][req.Version]; exists {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_released", "package version already released")
+		return
+	}
+
+	payload := &ReleasePayload{
+		Package: req.Package,
+		Version: req.Version.String(),
+		Day:     req.Day,
+	}
+	respBytes, _ := json.Marshal(struct {
+		Release *ReleasePayload `json:"release"`
+	}{Release: payload})
+
+	ev := Event{
+		Type:             "release_published",
+		ReleasePublished: payload,
+		Idempotency: &IdempotencyRecord{
+			CallerID:      caller.ID(),
+			Key:           idemKey,
+			Path:          path,
+			CanonicalBody: canon,
+			Status:        http.StatusCreated,
+			ResponseJSON:  respBytes,
+		},
+	}
+	if err := s.store.appendEventLocked(ev); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist event")
+		return
+	}
+	_ = s.store.state.applyEvent(ev, false)
+	writeJSON(w, http.StatusCreated, respBytes)
+}
+
+func (s *Server) handlePostAdvisories(w http.ResponseWriter, r *http.Request) {
+	raw, readErr := readBodyLimited(r, maxNormalBodyBytes)
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+
+	// 1. Token
+	caller, ok := s.authenticateLocked(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "missing or invalid token")
+		return
+	}
+	// 2. Role
+	if caller.Role != "feed" {
+		writeError(w, http.StatusForbidden, "forbidden", "feed role required")
+		return
+	}
+	// 3. Path IDs: none
+	// 4. Body & Idempotency-Key
+	idemKey, err := validateIdempotencyHeader(r.Header.Values("Idempotency-Key"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	if readErr != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", "invalid request body")
+		return
+	}
+	jv, err := parseStrictJSON(raw)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	req, err := parseAdvisoryRequest(jv)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	canon := jv.canonical()
+	path := r.URL.Path
+
+	// 5. Repeated key
+	if s.checkIdempotencyLocked(w, caller, idemKey, path, canon) {
+		return
+	}
+	// 6. stale_time
+	if req.Day < s.store.state.HighestAcceptedDay {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		return
+	}
+	// 7. Domain checks
+	if _, exists := s.store.state.Advisories[req.AdvisoryID]; exists {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_exists", "advisory_id already exists")
+		return
+	}
+
+	view := AdvisoryView{
+		AdvisoryID:   req.AdvisoryID,
+		Package:      req.Package,
+		Ranges:       req.Ranges,
+		Severity:     req.Severity,
+		Likelihood:   req.Likelihood,
+		PublishedDay: req.Day,
+		ExploitedDay: nil,
+	}
+	respBytes, _ := json.Marshal(struct {
+		Advisory AdvisoryView `json:"advisory"`
+	}{Advisory: view})
+
+	ev := Event{
+		Type: "advisory_published",
+		AdvisoryPublished: &AdvisoryPayload{
+			AdvisoryID: req.AdvisoryID,
+			Package:    req.Package,
+			Ranges:     req.Ranges,
+			Severity:   req.Severity,
+			Likelihood: req.Likelihood,
+			Day:        req.Day,
+		},
+		Idempotency: &IdempotencyRecord{
+			CallerID:      caller.ID(),
+			Key:           idemKey,
+			Path:          path,
+			CanonicalBody: canon,
+			Status:        http.StatusCreated,
+			ResponseJSON:  respBytes,
+		},
+	}
+	if err := s.store.appendEventLocked(ev); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist event")
+		return
+	}
+	_ = s.store.state.applyEvent(ev, false)
+	writeJSON(w, http.StatusCreated, respBytes)
+}
+
+func (s *Server) handlePostAdvisoryExploited(w http.ResponseWriter, r *http.Request, advisoryID string) {
+	raw, readErr := readBodyLimited(r, maxNormalBodyBytes)
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+
+	// 1. Token
+	caller, ok := s.authenticateLocked(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "missing or invalid token")
+		return
+	}
+	// 2. Role
+	if caller.Role != "feed" {
+		writeError(w, http.StatusForbidden, "forbidden", "feed role required")
+		return
+	}
+	// 3. Path IDs
+	adv, exists := s.store.state.Advisories[advisoryID]
+	if !exists {
+		writeError(w, http.StatusNotFound, "not_found", "unknown advisory_id")
+		return
+	}
+	// 4. Body & Idempotency-Key
+	idemKey, err := validateIdempotencyHeader(r.Header.Values("Idempotency-Key"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	if readErr != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", "invalid request body")
+		return
+	}
+	jv, err := parseStrictJSON(raw)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	req, err := parseExploitedRequest(jv)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	canon := jv.canonical()
+	path := r.URL.Path
+
+	// 5. Repeated key
+	if s.checkIdempotencyLocked(w, caller, idemKey, path, canon) {
+		return
+	}
+	// 6. stale_time
+	if req.Day < s.store.state.HighestAcceptedDay {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		return
+	}
+	// 7. Domain checks
+	if adv.ExploitedDay != nil {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_exploited", "advisory already flagged exploited")
+		return
+	}
+
+	view := s.store.state.advisoryView(adv)
+	d := req.Day
+	view.ExploitedDay = &d
+	respBytes, _ := json.Marshal(struct {
+		Advisory AdvisoryView `json:"advisory"`
+	}{Advisory: view})
+
+	ev := Event{
+		Type: "advisory_exploited",
+		AdvisoryExploited: &AdvisoryExploitedPayload{
+			AdvisoryID: advisoryID,
+			Day:        req.Day,
+		},
+		Idempotency: &IdempotencyRecord{
+			CallerID:      caller.ID(),
+			Key:           idemKey,
+			Path:          path,
+			CanonicalBody: canon,
+			Status:        http.StatusOK,
+			ResponseJSON:  respBytes,
+		},
+	}
+	if err := s.store.appendEventLocked(ev); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist event")
+		return
+	}
+	_ = s.store.state.applyEvent(ev, false)
+	writeJSON(w, http.StatusOK, respBytes)
+}
+
+func (s *Server) handlePostDeploymentScans(w http.ResponseWriter, r *http.Request, deploymentID string) {
+	raw, readErr := readBodyLimited(r, maxNormalBodyBytes)
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+
+	// 1. Token
+	caller, ok := s.authenticateLocked(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "missing or invalid token")
+		return
+	}
+	// 2. Role
+	if caller.Role != "scanner" {
+		writeError(w, http.StatusForbidden, "forbidden", "scanner role required")
+		return
+	}
+	// 3. Path IDs
+	dep, exists := s.store.state.Deployments[deploymentID]
+	if !exists {
+		writeError(w, http.StatusNotFound, "not_found", "unknown deployment_id")
+		return
+	}
+	// 4. Body & Idempotency-Key
+	idemKey, err := validateIdempotencyHeader(r.Header.Values("Idempotency-Key"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	if readErr != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", "invalid request body")
+		return
+	}
+	jv, err := parseStrictJSON(raw)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	req, err := parseScanRequest(jv)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	canon := jv.canonical()
+	path := r.URL.Path
+
+	// 5. Repeated key
+	if s.checkIdempotencyLocked(w, caller, idemKey, path, canon) {
+		return
+	}
+	// 6. stale_time
+	if req.Day < s.store.state.HighestAcceptedDay {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		return
+	}
+	// 7. Domain checks: all packages must be released
+	installed := make([]InstalledPackage, 0, len(req.Packages))
+	for _, sp := range req.Packages {
+		if _, released := s.store.state.Releases[sp.Package][sp.Version]; !released {
+			s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "unknown_release", "package version has not been released")
+			return
+		}
+		installed = append(installed, InstalledPackage{Package: sp.Package, Version: sp.Version.String()})
+	}
+	sort.Slice(installed, func(i, j int) bool {
+		return installed[i].Package < installed[j].Package
+	})
+
+	win := make([]int, len(dep.Windows))
+	copy(win, dep.Windows)
+	d := req.Day
+	depView := DeploymentView{
+		DeploymentID: dep.DeploymentID,
+		TeamID:       dep.TeamID,
+		Criticality:  dep.Criticality,
+		Windows:      win,
+		Packages:     installed,
+		LastScanDay:  &d,
+	}
+	respBytes, _ := json.Marshal(struct {
+		Deployment DeploymentView `json:"deployment"`
+	}{Deployment: depView})
+
+	ev := Event{
+		Type: "scan_reported",
+		ScanReported: &ScanPayload{
+			DeploymentID: deploymentID,
+			Day:          req.Day,
+			Packages:     installed,
+		},
+		Idempotency: &IdempotencyRecord{
+			CallerID:      caller.ID(),
+			Key:           idemKey,
+			Path:          path,
+			CanonicalBody: canon,
+			Status:        http.StatusOK,
+			ResponseJSON:  respBytes,
+		},
+	}
+	if err := s.store.appendEventLocked(ev); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist event")
+		return
+	}
+	_ = s.store.state.applyEvent(ev, false)
+	writeJSON(w, http.StatusOK, respBytes)
+}
+
+func (s *Server) handlePostDeploymentChanges(w http.ResponseWriter, r *http.Request, deploymentID string) {
+	raw, readErr := readBodyLimited(r, maxNormalBodyBytes)
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+
+	// 1. Token
+	caller, ok := s.authenticateLocked(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "missing or invalid token")
+		return
+	}
+	// 2. Role
+	if caller.Role != "ops" {
+		writeError(w, http.StatusForbidden, "forbidden", "ops role required")
+		return
+	}
+	// 3. Path IDs
+	dep, exists := s.store.state.Deployments[deploymentID]
+	if !exists {
+		writeError(w, http.StatusNotFound, "not_found", "unknown deployment_id")
+		return
+	}
+	// 4. Body & Idempotency-Key
+	idemKey, err := validateIdempotencyHeader(r.Header.Values("Idempotency-Key"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	if readErr != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", "invalid request body")
+		return
+	}
+	jv, err := parseStrictJSON(raw)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	req, err := parseChangeRequest(jv)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	canon := jv.canonical()
+	path := r.URL.Path
+
+	// 5. Repeated key
+	if s.checkIdempotencyLocked(w, caller, idemKey, path, canon) {
+		return
+	}
+	// 6. stale_time
+	if req.Day < s.store.state.HighestAcceptedDay {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		return
+	}
+	// 7. Compute updated view
+	depView := s.store.state.deploymentView(dep)
+	if req.Criticality != nil {
+		depView.Criticality = *req.Criticality
+	}
+	if req.Windows != nil {
+		win := make([]int, len(req.Windows))
+		copy(win, req.Windows)
+		depView.Windows = win
+	}
+	respBytes, _ := json.Marshal(struct {
+		Deployment DeploymentView `json:"deployment"`
+	}{Deployment: depView})
+
+	ev := Event{
+		Type: "deployment_changed",
+		DeploymentChanged: &DeploymentChangePayload{
+			DeploymentID: deploymentID,
+			Day:          req.Day,
+			Criticality:  req.Criticality,
+			Windows:      req.Windows,
+		},
+		Idempotency: &IdempotencyRecord{
+			CallerID:      caller.ID(),
+			Key:           idemKey,
+			Path:          path,
+			CanonicalBody: canon,
+			Status:        http.StatusOK,
+			ResponseJSON:  respBytes,
+		},
+	}
+	if err := s.store.appendEventLocked(ev); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist event")
+		return
+	}
+	_ = s.store.state.applyEvent(ev, false)
+	writeJSON(w, http.StatusOK, respBytes)
+}
+
+func (s *Server) handlePostPlans(w http.ResponseWriter, r *http.Request) {
+	raw, readErr := readBodyLimited(r, maxNormalBodyBytes)
+
+	s.store.mu.Lock()
+	defer s.store.mu.Unlock()
+
+	// 1. Token
+	caller, ok := s.authenticateLocked(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "missing or invalid token")
+		return
+	}
+	// 2. Role
+	if caller.Role != "ops" {
+		writeError(w, http.StatusForbidden, "forbidden", "ops role required")
+		return
+	}
+	// 3. Path IDs: none
+	// 4. Body & Idempotency-Key
+	idemKey, err := validateIdempotencyHeader(r.Header.Values("Idempotency-Key"))
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	if readErr != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", "invalid request body")
+		return
+	}
+	jv, err := parseStrictJSON(raw)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	req, err := parsePlanRequest(jv)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", err.Error())
+		return
+	}
+	canon := jv.canonical()
+	path := r.URL.Path
+
+	// 5. Repeated key
+	if s.checkIdempotencyLocked(w, caller, idemKey, path, canon) {
+		return
+	}
+	// 6. stale_time
+	if req.Day < s.store.state.HighestAcceptedDay {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "stale_time", "day is older than highest accepted day")
+		return
+	}
+	// 7. Domain checks
+	if _, exists := s.store.state.Plans[req.Day]; exists {
+		s.recordRefusalLocked(w, caller, idemKey, path, canon, http.StatusConflict, "already_planned", "plan already exists for day")
+		return
+	}
+
+	upgrades := s.store.state.computePlan(req.Day, req.Slots)
+	plan := &Plan{
+		Day:      req.Day,
+		Slots:    req.Slots,
+		Upgrades: upgrades,
+	}
+	respBytes, _ := json.Marshal(struct {
+		Plan *Plan `json:"plan"`
+	}{Plan: plan})
+
+	ev := Event{
+		Type:        "plan_created",
+		PlanCreated: plan,
+		Idempotency: &IdempotencyRecord{
+			CallerID:      caller.ID(),
+			Key:           idemKey,
+			Path:          path,
+			CanonicalBody: canon,
+			Status:        http.StatusCreated,
+			ResponseJSON:  respBytes,
+		},
+	}
+	if err := s.store.appendEventLocked(ev); err != nil {
+		writeError(w, http.StatusInternalServerError, "internal_error", "failed to persist event")
+		return
+	}
+	_ = s.store.state.applyEvent(ev, false)
+	writeJSON(w, http.StatusCreated, respBytes)
+}
+
+// --- Read-only API endpoints ---
+
+func (s *Server) handleGetAdvisory(w http.ResponseWriter, r *http.Request, advisoryID string) {
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+
+	caller, ok := s.authenticateLocked(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "missing or invalid token")
+		return
+	}
+	if caller.Role != "ops" {
+		writeError(w, http.StatusForbidden, "forbidden", "ops role required")
+		return
+	}
+	adv, exists := s.store.state.Advisories[advisoryID]
+	if !exists {
+		writeError(w, http.StatusNotFound, "not_found", "unknown advisory_id")
+		return
+	}
+	view := s.store.state.advisoryView(adv)
+	b, _ := json.Marshal(struct {
+		Advisory AdvisoryView `json:"advisory"`
+	}{Advisory: view})
+	writeJSON(w, http.StatusOK, b)
+}
+
+func (s *Server) handleGetDeployment(w http.ResponseWriter, r *http.Request, deploymentID string) {
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+
+	caller, ok := s.authenticateLocked(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "missing or invalid token")
+		return
+	}
+	if caller.Role != "ops" && caller.Role != "team" {
+		writeError(w, http.StatusForbidden, "forbidden", "ops or team role required")
+		return
+	}
+	dep, exists := s.store.state.Deployments[deploymentID]
+	if !exists || (caller.Role == "team" && dep.TeamID != caller.TeamID) {
+		writeError(w, http.StatusNotFound, "not_found", "unknown deployment_id")
+		return
+	}
+	view := s.store.state.deploymentView(dep)
+	b, _ := json.Marshal(struct {
+		Deployment DeploymentView `json:"deployment"`
+	}{Deployment: view})
+	writeJSON(w, http.StatusOK, b)
+}
+
+func (s *Server) handleGetExposures(w http.ResponseWriter, r *http.Request) {
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+
+	caller, ok := s.authenticateLocked(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "missing or invalid token")
+		return
+	}
+	if caller.Role != "ops" && caller.Role != "team" {
+		writeError(w, http.StatusForbidden, "forbidden", "ops or team role required")
+		return
+	}
+
+	q, err := url.ParseQuery(r.URL.RawQuery)
+	if err != nil {
+		writeError(w, http.StatusUnprocessableEntity, "validation_failed", "invalid query string")
+		return
+	}
+
+	var filterDepID string
+	if depVals, hasDep := q["deployment_id"]; hasDep {
+		if len(depVals) != 1 {
+			writeError(w, http.StatusUnprocessableEntity, "validation_failed", "duplicate deployment_id parameter")
+			return
+		}
+		filterDepID = depVals[0]
+		dep, exists := s.store.state.Deployments[filterDepID]
+		if !exists || (caller.Role == "team" && dep.TeamID != caller.TeamID) {
+			writeError(w, http.StatusNotFound, "not_found", "unknown deployment_id")
+			return
+		}
+	}
+
+	limit := 100
+	if limVals, hasLim := q["limit"]; hasLim {
+		if len(limVals) != 1 || !posIntReg.MatchString(limVals[0]) {
+			writeError(w, http.StatusUnprocessableEntity, "validation_failed", "limit must be an integer from 1 to 500")
+			return
+		}
+		n, err := strconv.Atoi(limVals[0])
+		if err != nil || n < 1 || n > 500 {
+			writeError(w, http.StatusUnprocessableEntity, "validation_failed", "limit must be an integer from 1 to 500")
+			return
+		}
+		limit = n
+	}
+
+	hasAfter := false
+	var afterDep, afterAdv string
+	if afterVals, ok := q["after"]; ok {
+		if len(afterVals) != 1 {
+			writeError(w, http.StatusUnprocessableEntity, "validation_failed", "invalid after parameter")
+			return
+		}
+		parts := strings.Split(afterVals[0], "/")
+		if len(parts) != 2 || !idRegex.MatchString(parts[0]) || !idRegex.MatchString(parts[1]) {
+			writeError(w, http.StatusUnprocessableEntity, "validation_failed", "after must be <deployment_id>/<advisory_id>")
+			return
+		}
+		hasAfter = true
+		afterDep = parts[0]
+		afterAdv = parts[1]
+	}
+
+	d := s.store.state.HighestAcceptedDay
+	matched := make([]*Exposure, 0)
+	for _, exp := range s.store.state.Exposures {
+		if filterDepID != "" && exp.DeploymentID != filterDepID {
+			continue
+		}
+		if caller.Role == "team" {
+			dep := s.store.state.Deployments[exp.DeploymentID]
+			if dep.TeamID != caller.TeamID {
+				continue
+			}
+		}
+		if hasAfter {
+			if exp.DeploymentID < afterDep || (exp.DeploymentID == afterDep && exp.AdvisoryID <= afterAdv) {
+				continue
+			}
+		}
+		matched = append(matched, exp)
+	}
+
+	sort.Slice(matched, func(i, j int) bool {
+		if matched[i].DeploymentID != matched[j].DeploymentID {
+			return matched[i].DeploymentID < matched[j].DeploymentID
+		}
+		return matched[i].AdvisoryID < matched[j].AdvisoryID
+	})
+
+	hasMore := false
+	if len(matched) > limit {
+		hasMore = true
+		matched = matched[:limit]
+	}
+
+	views := make([]ExposureView, 0, len(matched))
+	for _, exp := range matched {
+		adv := s.store.state.Advisories[exp.AdvisoryID]
+		views = append(views, ExposureView{
+			DeploymentID: exp.DeploymentID,
+			AdvisoryID:   exp.AdvisoryID,
+			Package:      exp.Package,
+			Version:      exp.Version.String(),
+			OpenedDay:    exp.OpenedDay,
+			FixBy:        exp.FixBy,
+			Exploited:    adv.ExploitedDay != nil && *adv.ExploitedDay <= d,
+			Overdue:      d > exp.FixBy,
+		})
+	}
+
+	b, _ := json.Marshal(struct {
+		Exposures []ExposureView `json:"exposures"`
+		HasMore   bool           `json:"has_more"`
+	}{
+		Exposures: views,
+		HasMore:   hasMore,
+	})
+	writeJSON(w, http.StatusOK, b)
+}
+
+func (s *Server) handleGetSummary(w http.ResponseWriter, r *http.Request) {
+	s.store.mu.RLock()
+	defer s.store.mu.RUnlock()
+
+	caller, ok := s.authenticateLocked(r)
+	if !ok {
+		writeError(w, http.StatusUnauthorized, "unauthenticated", "missing or invalid token")
+		return
+	}
+	if caller.Role != "ops" {
+		writeError(w, http.StatusForbidden, "forbidden", "ops role required")
+		return
+	}
+	summary := s.store.state.computeSummary()
+	b, _ := json.Marshal(summary)
+	writeJSON(w, http.StatusOK, b)
+}
