@@ -283,316 +283,995 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 		return string(b)
 	}
 
-	// Exact backtracking + MRV solver: finds the best valid coordinated set S (disjoint from existing U_d)
-	// containing seedPkg -> seedRel with marginal slot cost <= maxExtraSlots.
-	// Also reports whether any branch was pruned solely due to maxExtraSlots (budgetPruned).
-	findCoordinatedSet := func(info *depEcoInfo, seedPkg string, seedRel *ReleaseRecord, maxExtraSlots int) (*coordSolution, bool, bool) {
-		existing := plannedByDepEco[depEcoKey{depID: info.depID, eco: info.eco}]
-
-		marginalCost := func(p string, r *ReleaseRecord) int {
-			if info.eco == EcoPlain {
-				return 1
-			}
-			if paidSlots[sharedSlotKey{eco: info.eco, pkg: p, canon: r.Version.Canonical}] {
-				return 0
-			}
-			return 1
-		}
-
-		seedCost := marginalCost(seedPkg, seedRel)
-		if seedCost > maxExtraSlots {
-			return nil, false, true
-		}
-
-		// Quick pre-check: if seedRel requires a package not installed on dep, impossible.
-		for _, req := range seedRel.Requires {
-			if info.installed[req.Package] == nil {
-				return nil, false, false
-			}
-		}
-
-		// Precompute eligible newer non-yanked releases for each un-upgraded installed package in (dep, eco).
-		candCache := make(map[string][]*ReleaseRecord)
-		getAllNewer := func(p string) []*ReleaseRecord {
-			if list, ok := candCache[p]; ok {
-				return list
-			}
-			pk := PkgKey{Ecosystem: info.eco, Package: p}
-			curVer := info.dep.Packages[pk]
-			var out []*ReleaseRecord
-			for _, rr := range s.ReleaseList[pk] {
-				if !rr.Yanked && rr.Version.Compare(curVer) > 0 {
-					out = append(out, rr)
-				}
-			}
-			candCache[p] = out
-			return out
-		}
-
-		curS := map[string]*ReleaseRecord{seedPkg: seedRel}
-		var bestSol *coordSolution
-		budgetPruned := false
-		nodes := 0
-		const maxNodes = 25000
-
-		isFixed := func(p string) (*ReleaseRecord, bool) {
-			if r, ok := curS[p]; ok {
-				return r, true
-			}
-			if existing != nil {
-				if r, ok := existing[p]; ok {
-					return r, true
-				}
-			}
-			return nil, false
-		}
-
-		var dfs func(costSoFar int)
-		dfs = func(costSoFar int) {
-			if nodes >= maxNodes {
-				return
-			}
-			nodes++
-
-			// Identify all Rule 3 violations under M = existing ∪ curS.
-			violated := make(map[string]bool)
-
-			// 1. Check outgoing requirements of every package in curS (and existing).
-			checkOutgoing := func(p string, r *ReleaseRecord) bool {
-				for _, req := range r.Requires {
-					if info.installed[req.Package] == nil {
-						return false // missing required package -> impossible
-					}
-					if tr, fixed := isFixed(req.Package); fixed {
-						if !req.Range.Contains(tr.Version) {
-							return false // conflicts with already-fixed package
-						}
-					} else {
-						curT := info.installed[req.Package]
-						if !req.Range.Contains(curT.Version) {
-							violated[req.Package] = true
-						}
-					}
-				}
-				return true
-			}
-
-			for p, r := range curS {
-				if !checkOutgoing(p, r) {
-					return
-				}
-			}
-			for p, r := range existing {
-				if !checkOutgoing(p, r) {
-					return
-				}
-			}
-
-			// 2. Check incoming requirements from un-upgraded packages onto any package in M.
-			for p, curR := range info.installed {
-				if _, fixed := isFixed(p); fixed {
-					continue
-				}
-				if curR == nil {
-					continue
-				}
-				for _, req := range curR.Requires {
-					if tr, fixed := isFixed(req.Package); fixed {
-						if !req.Range.Contains(tr.Version) {
-							violated[p] = true
-							break
-						}
-					}
-				}
-			}
-
-			// Solution found when zero violations remain!
-			if len(violated) == 0 {
-				var totScore, totTodayW int64
-				var totClosed int
-				upsCopy := make(map[string]*ReleaseRecord, len(curS))
-				for p, r := range curS {
-					upsCopy[p] = r
-					ev := evalUpgrade(info.dep, info.eco, p, r)
-					totScore += ev.netScore
-					totTodayW += ev.todayNetW
-					totClosed += ev.closedCount
-				}
-				sol := &coordSolution{
-					depID:       info.depID,
-					eco:         info.eco,
-					upgrades:    upsCopy,
-					cost:        costSoFar,
-					netScore:    totScore,
-					todayNetW:   totTodayW,
-					closedCount: totClosed,
-					key:         makeSolKey(info.depID, info.eco, upsCopy),
-				}
-				if bestSol == nil ||
-					sol.netScore > bestSol.netScore ||
-					(sol.netScore == bestSol.netScore && sol.cost < bestSol.cost) ||
-					(sol.netScore == bestSol.netScore && sol.cost == bestSol.cost && len(sol.upgrades) < len(bestSol.upgrades)) ||
-					(sol.netScore == bestSol.netScore && sol.cost == bestSol.cost && len(sol.upgrades) == len(bestSol.upgrades) && sol.key < bestSol.key) {
-					bestSol = sol
-				}
-				return
-			}
-
-			// Lower-bound slot pruning.
-			remBudget := maxExtraSlots - costSoFar
-			if info.eco == EcoPlain && len(violated) > remBudget {
-				budgetPruned = true
-				return
-			}
-
-			// Compute valid candidates for each violated package and pick MRV variable.
-			var chosenVar string
-			var chosenCands []*ReleaseRecord
-			minExtraNeeded := 0
-
-			vList := make([]string, 0, len(violated))
-			for p := range violated {
-				vList = append(vList, p)
-			}
-			sort.Strings(vList)
-
-			for _, vp := range vList {
-				allNewer := getAllNewer(vp)
-				var valid []*ReleaseRecord
-				hasZeroCost := false
-				for _, cand := range allNewer {
-					mc := marginalCost(vp, cand)
-					// Local consistency check against M first so we accurately distinguish budget vs structural dead-ends.
-					ok := true
-					// (a) cand's outgoing requirements: must be installed, and if fixed in M must hold.
-					for _, req := range cand.Requires {
-						if info.installed[req.Package] == nil {
-							ok = false
-							break
-						}
-						if tr, fixed := isFixed(req.Package); fixed && !req.Range.Contains(tr.Version) {
-							ok = false
-							break
-						}
-					}
-					if !ok {
-						continue
-					}
-					// (b) M's outgoing requirements onto vp must hold for cand.
-					for _, r := range curS {
-						for _, req := range r.Requires {
-							if req.Package == vp && !req.Range.Contains(cand.Version) {
-								ok = false
-								break
-							}
-						}
-						if !ok {
-							break
-						}
-					}
-					if !ok {
-						continue
-					}
-					for _, r := range existing {
-						for _, req := range r.Requires {
-							if req.Package == vp && !req.Range.Contains(cand.Version) {
-								ok = false
-								break
-							}
-						}
-						if !ok {
-							break
-						}
-					}
-					if !ok {
-						continue
-					}
-					if mc > remBudget {
-						budgetPruned = true
-						continue
-					}
-					valid = append(valid, cand)
-					if mc == 0 {
-						hasZeroCost = true
-					}
-				}
-				if len(valid) == 0 {
-					return // dead end!
-				}
-				if !hasZeroCost {
-					minExtraNeeded++
-					if minExtraNeeded > remBudget {
-						budgetPruned = true
-						return // cannot satisfy all violated packages within budget
-					}
-				}
-				if chosenVar == "" || len(valid) < len(chosenCands) {
-					chosenVar = vp
-					chosenCands = valid
-				}
-			}
-
-			// Order values for chosenVar: 0-cost shared slots first, then highest netScore, fewest newlyOpened, newest version.
-			sort.Slice(chosenCands, func(i, j int) bool {
-				ci := marginalCost(chosenVar, chosenCands[i])
-				cj := marginalCost(chosenVar, chosenCands[j])
-				if ci != cj {
-					return ci < cj
-				}
-				ei := evalUpgrade(info.dep, info.eco, chosenVar, chosenCands[i])
-				ej := evalUpgrade(info.dep, info.eco, chosenVar, chosenCands[j])
-				return isBetterVersion(ei, ej)
-			})
-
-			for _, cand := range chosenCands {
-				mc := marginalCost(chosenVar, cand)
-				curS[chosenVar] = cand
-				dfs(costSoFar + mc)
-				delete(curS, chosenVar)
-				if bestSol != nil && nodes >= maxNodes {
-					return
-				}
-			}
-		}
-
-		dfs(seedCost)
-		if bestSol == nil {
-			return nil, false, budgetPruned
-		}
-		return bestSol, true, budgetPruned
+	// Precomputed integer-indexed dependency graph per (dep, eco) for fast, exact coordinated solving.
+	type resolvedReq struct {
+		targetIdx int
+		rng       Range
+		sig       string
+	}
+	type incomingReq struct {
+		srcIdx int
+		rng    Range
+	}
+	type depEcoGraph struct {
+		info        *depEcoInfo
+		pkgs        []string
+		pkgIdx      map[string]int
+		installed   []*ReleaseRecord
+		installedIn [][]incomingReq // targetIdx -> incoming reqs from installed[srcIdx]
+		allInRanges [][]incomingReq // targetIdx -> deduplicated incoming reqs from installed or any valid newer[srcIdx]
+		newer       [][]*ReleaseRecord
+		newerEval   [][]verEval
+		newerOut    [][][]resolvedReq // [p][j] -> sorted by targetIdx; releases with missing targets excluded
+		maxPosGain  []int64
+		undirAdj    [][]int
 	}
 
-	// Iterative deepening wrapper: finds minimal-slot coordinated set for (info, seedPkg, seedRel) up to maxExtraSlots.
-	// Clamps maxExtraSlots to remaining un-upgraded packages in (dep, eco) and stops early if no branch was budget-pruned.
-	// When wantPositive is true, continues to higher slot limits if a found solution has netScore <= 0 and deeper branches were budget-pruned.
-	findMinSlotCoordinated := func(info *depEcoInfo, seedPkg string, seedRel *ReleaseRecord, maxExtraSlots int, wantPositive bool) (*coordSolution, bool) {
-		existing := plannedByDepEco[depEcoKey{depID: info.depID, eco: info.eco}]
-		capSlots := len(info.installed) - len(existing)
+	formatReqSig := func(targetIdx int, rng Range) string {
+		var b []byte
+		var numBuf [20]byte
+		// Encode targetIdx
+		n := targetIdx
+		if n == 0 {
+			b = append(b, '0')
+		} else {
+			pos := len(numBuf)
+			for n > 0 {
+				pos--
+				numBuf[pos] = byte('0' + n%10)
+				n /= 10
+			}
+			b = append(b, numBuf[pos:]...)
+		}
+		b = append(b, ':')
+		if rng.introVer != nil {
+			b = append(b, rng.introVer.Canonical...)
+		} else if rng.Introduced != nil {
+			b = append(b, *rng.Introduced...)
+		} else {
+			b = append(b, '\x01')
+		}
+		b = append(b, '\x02')
+		if rng.fixedVer != nil {
+			b = append(b, rng.fixedVer.Canonical...)
+		} else if rng.Fixed != nil {
+			b = append(b, *rng.Fixed...)
+		} else {
+			b = append(b, '\x01')
+		}
+		b = append(b, '\x03')
+		return string(b)
+	}
+
+	graphCache := make(map[depEcoKey]*depEcoGraph)
+	getGraph := func(info *depEcoInfo) *depEcoGraph {
+		dk := depEcoKey{depID: info.depID, eco: info.eco}
+		if g, ok := graphCache[dk]; ok {
+			return g
+		}
+		n := len(info.installed)
+		pkgs := make([]string, 0, n)
+		for p := range info.installed {
+			pkgs = append(pkgs, p)
+		}
+		sort.Strings(pkgs)
+		pkgIdx := make(map[string]int, n)
+		installed := make([]*ReleaseRecord, n)
+		for i, p := range pkgs {
+			pkgIdx[p] = i
+			installed[i] = info.installed[p]
+		}
+
+		g := &depEcoGraph{
+			info:        info,
+			pkgs:        pkgs,
+			pkgIdx:      pkgIdx,
+			installed:   installed,
+			installedIn: make([][]incomingReq, n),
+			allInRanges: make([][]incomingReq, n),
+			newer:       make([][]*ReleaseRecord, n),
+			newerEval:   make([][]verEval, n),
+			newerOut:    make([][][]resolvedReq, n),
+			maxPosGain:  make([]int64, n),
+			undirAdj:    make([][]int, n),
+		}
+
+		adjSeen := make([]map[int]bool, n)
+		inSeen := make([]map[string]bool, n)
+		for i := 0; i < n; i++ {
+			adjSeen[i] = make(map[int]bool)
+			inSeen[i] = make(map[string]bool)
+		}
+		addEdge := func(u, v int) {
+			if u == v || u < 0 || v < 0 {
+				return
+			}
+			if !adjSeen[u][v] {
+				adjSeen[u][v] = true
+				g.undirAdj[u] = append(g.undirAdj[u], v)
+			}
+			if !adjSeen[v][u] {
+				adjSeen[v][u] = true
+				g.undirAdj[v] = append(g.undirAdj[v], u)
+			}
+		}
+		addAllIn := func(targetIdx, srcIdx int, rng Range) {
+			key := formatReqSig(srcIdx, rng)
+			if !inSeen[targetIdx][key] {
+				inSeen[targetIdx][key] = true
+				g.allInRanges[targetIdx] = append(g.allInRanges[targetIdx], incomingReq{srcIdx: srcIdx, rng: rng})
+			}
+		}
+
+		for i, p := range pkgs {
+			if inst := installed[i]; inst != nil {
+				for _, req := range inst.Requires {
+					if ti, ok := pkgIdx[req.Package]; ok {
+						g.installedIn[ti] = append(g.installedIn[ti], incomingReq{srcIdx: i, rng: req.Range})
+						addAllIn(ti, i, req.Range)
+						addEdge(i, ti)
+					}
+				}
+			}
+
+			pk := PkgKey{Ecosystem: info.eco, Package: p}
+			curVer := info.dep.Packages[pk]
+			for _, rr := range s.ReleaseList[pk] {
+				if rr.Yanked || rr.Version.Compare(curVer) <= 0 {
+					continue
+				}
+				missing := false
+				rreqs := make([]resolvedReq, 0, len(rr.Requires))
+				for _, req := range rr.Requires {
+					ti, ok := pkgIdx[req.Package]
+					if !ok {
+						missing = true
+						break
+					}
+					rreqs = append(rreqs, resolvedReq{
+						targetIdx: ti,
+						rng:       req.Range,
+						sig:       formatReqSig(ti, req.Range),
+					})
+				}
+				if missing {
+					continue
+				}
+				sort.Slice(rreqs, func(a, b int) bool {
+					return rreqs[a].targetIdx < rreqs[b].targetIdx
+				})
+				ev := evalUpgrade(info.dep, info.eco, p, rr)
+				if ev.netScore > g.maxPosGain[i] {
+					g.maxPosGain[i] = ev.netScore
+				}
+				g.newer[i] = append(g.newer[i], rr)
+				g.newerEval[i] = append(g.newerEval[i], ev)
+				g.newerOut[i] = append(g.newerOut[i], rreqs)
+				for _, req := range rreqs {
+					addAllIn(req.targetIdx, i, req.rng)
+					addEdge(i, req.targetIdx)
+				}
+			}
+		}
+		for i := 0; i < n; i++ {
+			sort.Ints(g.undirAdj[i])
+		}
+		graphCache[dk] = g
+		return g
+	}
+
+	marginalCostIdx := func(g *depEcoGraph, pIdx, rIdx int) int {
+		if g.info.eco == EcoPlain {
+			return 1
+		}
+		if paidSlots[sharedSlotKey{eco: g.info.eco, pkg: g.pkgs[pIdx], canon: g.newer[pIdx][rIdx].Version.Canonical}] {
+			return 0
+		}
+		return 1
+	}
+
+	// Build dynamic equivalence key for candidate (pIdx, rIdx) given fixedRelIdx (-1 = unfixed).
+	// Two candidates with the same (mc, unfixed outgoing reqs, unfixed incoming range satisfaction)
+	// have identical Rule 3 feasibility and slot cost for EVERY possible completion of unfixed packages.
+	dynCandEquivKey := func(g *depEcoGraph, pIdx, rIdx int, mc int, fixedRelIdx []int) string {
+		var b []byte
+		if mc == 0 {
+			b = append(b, '0')
+		} else {
+			b = append(b, '1')
+		}
+		b = append(b, '|')
+		for _, req := range g.newerOut[pIdx][rIdx] {
+			if fixedRelIdx[req.targetIdx] < 0 {
+				b = append(b, req.sig...)
+			}
+		}
+		b = append(b, '|')
+		ver := g.newer[pIdx][rIdx].Version
+		for _, in := range g.allInRanges[pIdx] {
+			if fixedRelIdx[in.srcIdx] < 0 {
+				if in.rng.Contains(ver) {
+					b = append(b, '1')
+				} else {
+					b = append(b, '0')
+				}
+			}
+		}
+		return string(b)
+	}
+
+	// Helper to compare ROI of two positive-score solutions (cost >= 1, or cost == 0 strictly preferred).
+	betterPositiveROI := func(a, b *coordSolution) bool {
+		if b == nil {
+			return true
+		}
+		if a.cost == 0 && b.cost > 0 {
+			return true
+		}
+		if b.cost == 0 && a.cost > 0 {
+			return false
+		}
+		if a.cost > 0 && b.cost > 0 {
+			lHi, lLo := bits.Mul64(uint64(a.netScore), uint64(b.cost))
+			rHi, rLo := bits.Mul64(uint64(b.netScore), uint64(a.cost))
+			if lHi != rHi {
+				return lHi > rHi
+			}
+			if lLo != rLo {
+				return lLo > rLo
+			}
+		}
+		if a.cost != b.cost {
+			return a.cost < b.cost
+		}
+		if a.netScore != b.netScore {
+			return a.netScore > b.netScore
+		}
+		if a.todayNetW != b.todayNetW {
+			return a.todayNetW > b.todayNetW
+		}
+		if a.closedCount != b.closedCount {
+			return a.closedCount > b.closedCount
+		}
+		if len(a.upgrades) != len(b.upgrades) {
+			return len(a.upgrades) < len(b.upgrades)
+		}
+		return a.key < b.key
+	}
+
+	betterFallbackSol := func(a, b *coordSolution) bool {
+		if b == nil {
+			return true
+		}
+		if a.netScore != b.netScore {
+			return a.netScore > b.netScore
+		}
+		if a.cost != b.cost {
+			return a.cost < b.cost
+		}
+		if len(a.upgrades) != len(b.upgrades) {
+			return len(a.upgrades) < len(b.upgrades)
+		}
+		return a.key < b.key
+	}
+
+	// Exact coordinated-set solver (no node-cap truncation):
+	// Uses dynamic candidate equivalence pruning, forced-singleton unit propagation,
+	// 1-step forward checking, exact connected-component decomposition with 1D knapsack DP,
+	// and Pareto branch-and-bound pruning.
+	// Returns (bestZeroSlot, bestPaidSlot) for (g, seedIdx, seedRelIdx) within maxExtraSlots.
+	// When wantPositive is true, bestPaidSlot selects the optimal positive-ROI solution (or best >=0 for non-plain);
+	// when wantPositive is false (Phase 2 fallback), bestZeroSlot and bestPaidSlot pick optimal fallback solutions.
+	solveCoordinatedExact := func(g *depEcoGraph, seedIdx, seedRelIdx int, maxExtraSlots int, wantPositive bool) (*coordSolution, *coordSolution) {
+		n := len(g.pkgs)
+		existing := plannedByDepEco[depEcoKey{depID: g.info.depID, eco: g.info.eco}]
+
+		fixedRelIdx := make([]int, n)
+		for i := range fixedRelIdx {
+			fixedRelIdx[i] = -1
+		}
+		existingCount := 0
+		var existingList []int
+		for p, rr := range existing {
+			pi := g.pkgIdx[p]
+			// Locate rr in g.newer[pi]
+			found := -1
+			for j, cand := range g.newer[pi] {
+				if cand.Version.Canonical == rr.Version.Canonical {
+					found = j
+					break
+				}
+			}
+			if found < 0 {
+				return nil, nil
+			}
+			fixedRelIdx[pi] = found
+			existingCount++
+			existingList = append(existingList, pi)
+		}
+		sort.Ints(existingList)
+
+		capSlots := n - existingCount
 		if capSlots < 0 {
 			capSlots = 0
 		}
 		if maxExtraSlots > capSlots {
 			maxExtraSlots = capSlots
 		}
-		var fallback *coordSolution
-		for lim := 0; lim <= maxExtraSlots; lim++ {
-			sol, ok, pruned := findCoordinatedSet(info, seedPkg, seedRel, lim)
-			if ok {
-				if !wantPositive || sol.netScore > 0 {
-					return sol, true
-				}
-				if fallback == nil || sol.netScore > fallback.netScore {
-					fallback = sol
+
+		seedCost := marginalCostIdx(g, seedIdx, seedRelIdx)
+		if seedCost > maxExtraSlots {
+			return nil, nil
+		}
+
+		// Verify seed compatibility with existing planned upgrades.
+		seedVer := g.newer[seedIdx][seedRelIdx].Version
+		for _, req := range g.newerOut[seedIdx][seedRelIdx] {
+			if fr := fixedRelIdx[req.targetIdx]; fr >= 0 {
+				if !req.rng.Contains(g.newer[req.targetIdx][fr].Version) {
+					return nil, nil
 				}
 			}
-			if !pruned {
+		}
+		for _, ep := range existingList {
+			for _, req := range g.newerOut[ep][fixedRelIdx[ep]] {
+				if req.targetIdx == seedIdx && !req.rng.Contains(seedVer) {
+					return nil, nil
+				}
+			}
+		}
+
+		fixedRelIdx[seedIdx] = seedRelIdx
+		baseUpgrades := []int{seedIdx}
+		baseCost := seedCost
+		baseEv := g.newerEval[seedIdx][seedRelIdx]
+		baseScore := baseEv.netScore
+		baseTodayW := baseEv.todayNetW
+		baseClosed := baseEv.closedCount
+
+		// Check if candidate (vp, rIdx) is locally consistent with current fixedRelIdx and passes 1-step lookahead.
+		candLocallyValid := func(vp, rIdx int, fixedList []int) bool {
+			ver := g.newer[vp][rIdx].Version
+			// (a) Outgoing reqs of cand against fixed packages + 1-step lookahead on unfixed targets.
+			for _, req := range g.newerOut[vp][rIdx] {
+				if fr := fixedRelIdx[req.targetIdx]; fr >= 0 {
+					if !req.rng.Contains(g.newer[req.targetIdx][fr].Version) {
+						return false
+					}
+				} else if inst := g.installed[req.targetIdx]; inst == nil || !req.rng.Contains(inst.Version) {
+					// targetIdx will be forced to upgrade; verify >= 1 compatible newer release exists.
+					hasCompat := false
+					for tj, tr := range g.newer[req.targetIdx] {
+						if !req.rng.Contains(tr.Version) {
+							continue
+						}
+						tOk := true
+						for _, treq := range g.newerOut[req.targetIdx][tj] {
+							if treq.targetIdx == vp && !treq.rng.Contains(ver) {
+								tOk = false
+								break
+							}
+						}
+						if tOk {
+							hasCompat = true
+							break
+						}
+					}
+					if !hasCompat {
+						return false
+					}
+				}
+			}
+			// (b) Outgoing reqs of fixed packages onto vp must hold for cand.
+			for _, fp := range fixedList {
+				for _, req := range g.newerOut[fp][fixedRelIdx[fp]] {
+					if req.targetIdx == vp && !req.rng.Contains(ver) {
+						return false
+					}
+				}
+			}
+			// (c) 1-step lookahead on unfixed packages whose installed version violates cand.
+			for _, in := range g.installedIn[vp] {
+				if fixedRelIdx[in.srcIdx] >= 0 || in.rng.Contains(ver) {
+					continue
+				}
+				hasCompat := false
+				for sj := range g.newer[in.srcIdx] {
+					sOk := true
+					for _, sreq := range g.newerOut[in.srcIdx][sj] {
+						if sreq.targetIdx == vp && !sreq.rng.Contains(ver) {
+							sOk = false
+							break
+						}
+					}
+					if sOk {
+						hasCompat = true
+						break
+					}
+				}
+				if !hasCompat {
+					return false
+				}
+			}
+			return true
+		}
+
+		// Collect dynamic-equivalence-pruned valid candidate indices for vp within remBudget.
+		// Also returns whether any locally valid candidate was rejected solely by budget, and whether a 0-cost cand exists.
+		validEquivCands := func(vp int, candPool []int, fixedList []int, remBudget int) ([]int, bool, bool) {
+			bestByKey := make(map[string]int)
+			var orderKeys []string
+			hasZero := false
+			pruned := false
+			for _, rIdx := range candPool {
+				if !candLocallyValid(vp, rIdx, fixedList) {
+					continue
+				}
+				mc := marginalCostIdx(g, vp, rIdx)
+				if mc > remBudget {
+					pruned = true
+					continue
+				}
+				if mc == 0 {
+					hasZero = true
+				}
+				ek := dynCandEquivKey(g, vp, rIdx, mc, fixedRelIdx)
+				if prevIdx, exists := bestByKey[ek]; !exists {
+					bestByKey[ek] = rIdx
+					orderKeys = append(orderKeys, ek)
+				} else if isBetterVersion(g.newerEval[vp][rIdx], g.newerEval[vp][prevIdx]) {
+					bestByKey[ek] = rIdx
+				}
+			}
+			if len(orderKeys) == 0 {
+				return nil, hasZero, pruned
+			}
+			res := make([]int, 0, len(orderKeys))
+			for _, ek := range orderKeys {
+				res = append(res, bestByKey[ek])
+			}
+			sort.Slice(res, func(i, j int) bool {
+				ci := marginalCostIdx(g, vp, res[i])
+				cj := marginalCostIdx(g, vp, res[j])
+				if ci != cj {
+					return ci < cj
+				}
+				return isBetterVersion(g.newerEval[vp][res[i]], g.newerEval[vp][res[j]])
+			})
+			return res, hasZero, pruned
+		}
+
+		allFixedList := make([]int, 0, len(existingList)+len(baseUpgrades))
+		allFixedList = append(allFixedList, existingList...)
+		allFixedList = append(allFixedList, seedIdx)
+
+		buildSol := func(chosenPairs []int) *coordSolution {
+			ups := make(map[string]*ReleaseRecord, len(baseUpgrades)+len(chosenPairs)/2)
+			cost := baseCost
+			score := baseScore
+			todayW := baseTodayW
+			closed := baseClosed
+			for _, p := range baseUpgrades {
+				ups[g.pkgs[p]] = g.newer[p][fixedRelIdx[p]]
+			}
+			for i := 0; i < len(chosenPairs); i += 2 {
+				p := chosenPairs[i]
+				rIdx := chosenPairs[i+1]
+				ups[g.pkgs[p]] = g.newer[p][rIdx]
+				cost += marginalCostIdx(g, p, rIdx)
+				ev := g.newerEval[p][rIdx]
+				score += ev.netScore
+				todayW += ev.todayNetW
+				closed += ev.closedCount
+			}
+			return &coordSolution{
+				depID:       g.info.depID,
+				eco:         g.info.eco,
+				upgrades:    ups,
+				cost:        cost,
+				netScore:    score,
+				todayNetW:   todayW,
+				closedCount: closed,
+				key:         makeSolKey(g.info.depID, g.info.eco, ups),
+			}
+		}
+
+		// Step A: Forced-singleton unit propagation loop.
+		allNewerPool := func(p int) []int {
+			m := len(g.newer[p])
+			out := make([]int, m)
+			for j := 0; j < m; j++ {
+				out[j] = j
+			}
+			return out
+		}
+
+		var rootViolated []int
+		for {
+			violMark := make([]bool, n)
+			rootViolated = rootViolated[:0]
+			for _, fp := range allFixedList {
+				fr := fixedRelIdx[fp]
+				fVer := g.newer[fp][fr].Version
+				for _, req := range g.newerOut[fp][fr] {
+					if tfr := fixedRelIdx[req.targetIdx]; tfr >= 0 {
+						if !req.rng.Contains(g.newer[req.targetIdx][tfr].Version) {
+							return nil, nil
+						}
+					} else if inst := g.installed[req.targetIdx]; inst == nil || !req.rng.Contains(inst.Version) {
+						if !violMark[req.targetIdx] {
+							violMark[req.targetIdx] = true
+							rootViolated = append(rootViolated, req.targetIdx)
+						}
+					}
+				}
+				for _, in := range g.installedIn[fp] {
+					if fixedRelIdx[in.srcIdx] < 0 && !in.rng.Contains(fVer) {
+						if !violMark[in.srcIdx] {
+							violMark[in.srcIdx] = true
+							rootViolated = append(rootViolated, in.srcIdx)
+						}
+					}
+				}
+			}
+
+			if len(rootViolated) == 0 {
+				sol := buildSol(nil)
+				if sol.cost == 0 {
+					return sol, nil
+				}
+				return nil, sol
+			}
+
+			sort.Ints(rootViolated)
+			remBudget := maxExtraSlots - baseCost
+			if g.info.eco == EcoPlain && len(rootViolated) > remBudget {
+				return nil, nil
+			}
+
+			minNeed := 0
+			var forcedPairs []int
+			for _, vp := range rootViolated {
+				cands, hasZero, _ := validEquivCands(vp, allNewerPool(vp), allFixedList, remBudget)
+				if len(cands) == 0 {
+					return nil, nil
+				}
+				if !hasZero {
+					minNeed++
+					if minNeed > remBudget {
+						return nil, nil
+					}
+				}
+				if len(cands) == 1 {
+					forcedPairs = append(forcedPairs, vp, cands[0])
+				}
+			}
+
+			if len(forcedPairs) == 0 {
 				break
 			}
+			// Assign all forced singletons (verifying pairwise compatibility on next iteration).
+			for i := 0; i < len(forcedPairs); i += 2 {
+				vp := forcedPairs[i]
+				rIdx := forcedPairs[i+1]
+				mc := marginalCostIdx(g, vp, rIdx)
+				if baseCost+mc > maxExtraSlots {
+					return nil, nil
+				}
+				fixedRelIdx[vp] = rIdx
+				baseUpgrades = append(baseUpgrades, vp)
+				allFixedList = append(allFixedList, vp)
+				baseCost += mc
+				ev := g.newerEval[vp][rIdx]
+				baseScore += ev.netScore
+				baseTodayW += ev.todayNetW
+				baseClosed += ev.closedCount
+			}
 		}
-		if fallback != nil {
-			return fallback, true
+
+		// Step B: Exact Connected-Component Decomposition over un-fixed packages U.
+		remBudget := maxExtraSlots - baseCost
+		violSet := make([]bool, n)
+		for _, vp := range rootViolated {
+			violSet[vp] = true
 		}
-		return nil, false
+
+		compID := make([]int, n)
+		for i := range compID {
+			compID[i] = -1
+		}
+		type compInfo struct {
+			nodes   []int
+			viol    []int
+			minCost int
+		}
+		var comps []compInfo
+		queue := make([]int, 0, n)
+		for _, vp := range rootViolated {
+			if compID[vp] >= 0 {
+				continue
+			}
+			cid := len(comps)
+			compID[vp] = cid
+			queue = append(queue[:0], vp)
+			var nodes []int
+			var viol []int
+			for head := 0; head < len(queue); head++ {
+				u := queue[head]
+				nodes = append(nodes, u)
+				if violSet[u] {
+					viol = append(viol, u)
+				}
+				for _, nb := range g.undirAdj[u] {
+					if fixedRelIdx[nb] < 0 && compID[nb] < 0 {
+						compID[nb] = cid
+						queue = append(queue, nb)
+					}
+				}
+			}
+			sort.Ints(nodes)
+			sort.Ints(viol)
+			minC := 0
+			if g.info.eco == EcoPlain {
+				minC = len(viol)
+			} else {
+				for _, v := range viol {
+					hasZ := false
+					for rIdx := range g.newer[v] {
+						if marginalCostIdx(g, v, rIdx) == 0 && candLocallyValid(v, rIdx, allFixedList) {
+							hasZ = true
+							break
+						}
+					}
+					if !hasZ {
+						minC++
+					}
+				}
+			}
+			comps = append(comps, compInfo{nodes: nodes, viol: viol, minCost: minC})
+		}
+
+		totalMinCost := 0
+		for _, c := range comps {
+			totalMinCost += c.minCost
+		}
+		if totalMinCost > remBudget {
+			return nil, nil
+		}
+
+		// Solve smallest components first so UNSAT components fail immediately.
+		sort.Slice(comps, func(i, j int) bool {
+			if len(comps[i].nodes) != len(comps[j].nodes) {
+				return len(comps[i].nodes) < len(comps[j].nodes)
+			}
+			return comps[i].nodes[0] < comps[j].nodes[0]
+		})
+
+		type compSol struct {
+			cost        int
+			netScore    int64
+			todayNetW   int64
+			closedCount int
+			pairs       []int // flattened (pkgIdx, relIdx)
+		}
+
+		// Exact Pareto Branch-and-Bound solver for a single connected component.
+		solveOneComp := func(ci compInfo, compBudget int) []*compSol {
+			m := len(ci.nodes)
+			if compBudget > m {
+				compBudget = m
+			}
+			// Pre-filter candidates of each node in comp against static M_root (allFixedList).
+			baseCands := make(map[int][]int, m)
+			compMaxZeroPos := make(map[int]int64, m)
+			compMaxPaidPos := make(map[int]int64, m)
+			for _, u := range ci.nodes {
+				var pool []int
+				var maxZP, maxPP int64
+				for rIdx := range g.newer[u] {
+					if candLocallyValid(u, rIdx, allFixedList) {
+						pool = append(pool, rIdx)
+						sc := g.newerEval[u][rIdx].netScore
+						if marginalCostIdx(g, u, rIdx) == 0 {
+							if sc > maxZP {
+								maxZP = sc
+							}
+						} else if sc > maxPP {
+							maxPP = sc
+						}
+					}
+				}
+				baseCands[u] = pool
+				compMaxZeroPos[u] = maxZP
+				compMaxPaidPos[u] = maxPP
+			}
+
+			bestByCost := make([]*compSol, compBudget+1)
+			compCurS := make([]int, 0, m)
+
+			var dfs func(costSoFar int, scoreSoFar, todayWSoFar int64, closedSoFar int)
+			dfs = func(costSoFar int, scoreSoFar, todayWSoFar int64, closedSoFar int) {
+				// Find all Rule 3 violations inside this component.
+				var viol []int
+				violMap := make(map[int]bool, m)
+				for _, v := range ci.viol {
+					if fixedRelIdx[v] < 0 {
+						violMap[v] = true
+						viol = append(viol, v)
+					}
+				}
+				for _, p := range compCurS {
+					pr := fixedRelIdx[p]
+					pVer := g.newer[p][pr].Version
+					for _, req := range g.newerOut[p][pr] {
+						if tfr := fixedRelIdx[req.targetIdx]; tfr >= 0 {
+							if !req.rng.Contains(g.newer[req.targetIdx][tfr].Version) {
+								return
+							}
+						} else if inst := g.installed[req.targetIdx]; inst == nil || !req.rng.Contains(inst.Version) {
+							if !violMap[req.targetIdx] {
+								violMap[req.targetIdx] = true
+								viol = append(viol, req.targetIdx)
+							}
+						}
+					}
+					for _, in := range g.installedIn[p] {
+						if fixedRelIdx[in.srcIdx] < 0 && !in.rng.Contains(pVer) {
+							if !violMap[in.srcIdx] {
+								violMap[in.srcIdx] = true
+								viol = append(viol, in.srcIdx)
+							}
+						}
+					}
+				}
+
+				if len(viol) == 0 {
+					prev := bestByCost[costSoFar]
+					nUp := len(compCurS)
+					if prev == nil ||
+						scoreSoFar > prev.netScore ||
+						(scoreSoFar == prev.netScore && nUp < len(prev.pairs)/2) {
+						pairs := make([]int, 0, nUp*2)
+						for _, p := range compCurS {
+							pairs = append(pairs, p, fixedRelIdx[p])
+						}
+						bestByCost[costSoFar] = &compSol{
+							cost:        costSoFar,
+							netScore:    scoreSoFar,
+							todayNetW:   todayWSoFar,
+							closedCount: closedSoFar,
+							pairs:       pairs,
+						}
+					}
+					return
+				}
+
+				remB := compBudget - costSoFar
+				if g.info.eco == EcoPlain && len(viol) > remB {
+					return
+				}
+
+				sort.Ints(viol)
+
+				chosenVar := -1
+				var chosenCands []int
+				minNeed := 0
+				var sumMaxViolScore int64
+
+				for _, vp := range viol {
+					cands, hasZero, _ := validEquivCands(vp, baseCands[vp], compCurS, remB)
+					if len(cands) == 0 {
+						return
+					}
+					if !hasZero {
+						minNeed++
+						if minNeed > remB {
+							return
+						}
+					}
+					maxV := g.newerEval[vp][cands[0]].netScore
+					for _, c := range cands[1:] {
+						if sc := g.newerEval[vp][c].netScore; sc > maxV {
+							maxV = sc
+						}
+					}
+					sumMaxViolScore += maxV
+					if chosenVar < 0 || len(cands) < len(chosenCands) {
+						chosenVar = vp
+						chosenCands = cands
+					}
+				}
+
+				// Exact Pareto branch-and-bound pruning.
+				lbCost := costSoFar + minNeed
+				lbLen := len(compCurS) + len(viol)
+				extraSlots := remB - minNeed
+				var sumPosOther int64
+				var paidExtras []int64
+				for _, u := range ci.nodes {
+					if fixedRelIdx[u] < 0 && !violMap[u] {
+						zp := compMaxZeroPos[u]
+						sumPosOther += zp
+						if extraSlots > 0 && compMaxPaidPos[u] > zp {
+							paidExtras = append(paidExtras, compMaxPaidPos[u]-zp)
+						}
+					}
+				}
+				if len(paidExtras) > 0 {
+					if len(paidExtras) > extraSlots {
+						sort.Slice(paidExtras, func(i, j int) bool { return paidExtras[i] > paidExtras[j] })
+						paidExtras = paidExtras[:extraSlots]
+					}
+					for _, d := range paidExtras {
+						sumPosOther += d
+					}
+				}
+				ubScore := scoreSoFar + sumMaxViolScore + sumPosOther
+				for c0 := 0; c0 <= lbCost; c0++ {
+					b := bestByCost[c0]
+					if b == nil {
+						continue
+					}
+					// Keep 0-cost negative solutions from pruning c > 0 solutions needed by Phase 2 Rule 4 fallback.
+					if c0 == 0 && lbCost > 0 && (b.netScore < 0 || (baseCost == 0 && baseScore+b.netScore < 0)) {
+						continue
+					}
+					if ubScore < b.netScore ||
+						(ubScore == b.netScore && (c0 < lbCost || len(b.pairs)/2 <= lbLen)) {
+						return
+					}
+				}
+
+				for _, rIdx := range chosenCands {
+					mc := marginalCostIdx(g, chosenVar, rIdx)
+					ev := g.newerEval[chosenVar][rIdx]
+					fixedRelIdx[chosenVar] = rIdx
+					compCurS = append(compCurS, chosenVar)
+					dfs(costSoFar+mc, scoreSoFar+ev.netScore, todayWSoFar+ev.todayNetW, closedSoFar+ev.closedCount)
+					compCurS = compCurS[:len(compCurS)-1]
+					fixedRelIdx[chosenVar] = -1
+				}
+			}
+
+			dfs(0, 0, 0, 0)
+			var pareto []*compSol
+			for _, cs := range bestByCost {
+				if cs != nil {
+					pareto = append(pareto, cs)
+				}
+			}
+			return pareto
+		}
+
+		// Solve each component and combine via exact 1D knapsack DP over cost 0..remBudget.
+		type dpState struct {
+			valid       bool
+			netScore    int64
+			todayNetW   int64
+			closedCount int
+			pairs       []int
+		}
+		dp := make([]dpState, remBudget+1)
+		dp[0] = dpState{valid: true}
+
+		remainingMin := totalMinCost
+		for _, ci := range comps {
+			remainingMin -= ci.minCost
+			compBudget := remBudget - remainingMin
+			pareto := solveOneComp(ci, compBudget)
+			if len(pareto) == 0 {
+				return nil, nil
+			}
+			nextDP := make([]dpState, remBudget+1)
+			anyValid := false
+			for cPrev := 0; cPrev <= remBudget; cPrev++ {
+				if !dp[cPrev].valid {
+					continue
+				}
+				for _, cs := range pareto {
+					cNew := cPrev + cs.cost
+					if cNew > remBudget {
+						continue
+					}
+					sc := dp[cPrev].netScore + cs.netScore
+					nPairs := len(dp[cPrev].pairs) + len(cs.pairs)
+					if !nextDP[cNew].valid ||
+						sc > nextDP[cNew].netScore ||
+						(sc == nextDP[cNew].netScore && nPairs < len(nextDP[cNew].pairs)) {
+						combined := make([]int, 0, nPairs)
+						combined = append(combined, dp[cPrev].pairs...)
+						combined = append(combined, cs.pairs...)
+						nextDP[cNew] = dpState{
+							valid:       true,
+							netScore:    sc,
+							todayNetW:   dp[cPrev].todayNetW + cs.todayNetW,
+							closedCount: dp[cPrev].closedCount + cs.closedCount,
+							pairs:       combined,
+						}
+						anyValid = true
+					}
+				}
+			}
+			if !anyValid {
+				return nil, nil
+			}
+			dp = nextDP
+		}
+
+		var bestZero, bestPaid, bestNonNegPaid *coordSolution
+		for c := 0; c <= remBudget; c++ {
+			if !dp[c].valid {
+				continue
+			}
+			sol := buildSol(dp[c].pairs)
+			if sol.cost == 0 {
+				if betterFallbackSol(sol, bestZero) {
+					bestZero = sol
+				}
+			} else if wantPositive {
+				if sol.netScore > 0 {
+					if betterPositiveROI(sol, bestPaid) {
+						bestPaid = sol
+					}
+				} else if g.info.eco != EcoPlain && sol.netScore == 0 {
+					if betterFallbackSol(sol, bestNonNegPaid) {
+						bestNonNegPaid = sol
+					}
+				}
+			} else {
+				if betterFallbackSol(sol, bestPaid) {
+					bestPaid = sol
+				}
+			}
+		}
+		if wantPositive && bestPaid == nil {
+			bestPaid = bestNonNegPaid
+		}
+		return bestZero, bestPaid
+	}
+
+	// Group non-standalone seed candidates for (g, pkgIdx) into exact structural equivalence classes
+	// so identical seed releases (e.g. app@2.0..11.0 with identical requires/incoming/cost) are solved ONCE.
+	type seedEquivGroup struct {
+		repIdx  int
+		allIdxs []int
+		mc      int
+	}
+	groupNonStandaloneSeeds := func(g *depEcoGraph, seedIdx int, seedRelIdxs []int) []seedEquivGroup {
+		existing := plannedByDepEco[depEcoKey{depID: g.info.depID, eco: g.info.eco}]
+		fixedRelIdx := make([]int, len(g.pkgs))
+		for i := range fixedRelIdx {
+			fixedRelIdx[i] = -1
+		}
+		for p, rr := range existing {
+			pi := g.pkgIdx[p]
+			for j, cand := range g.newer[pi] {
+				if cand.Version.Canonical == rr.Version.Canonical {
+					fixedRelIdx[pi] = j
+					break
+				}
+			}
+		}
+		byKey := make(map[string]int, len(seedRelIdxs))
+		var groups []seedEquivGroup
+		for _, rIdx := range seedRelIdxs {
+			mc := marginalCostIdx(g, seedIdx, rIdx)
+			ek := dynCandEquivKey(g, seedIdx, rIdx, mc, fixedRelIdx)
+			if gi, ok := byKey[ek]; !ok {
+				byKey[ek] = len(groups)
+				groups = append(groups, seedEquivGroup{
+					repIdx:  rIdx,
+					allIdxs: []int{rIdx},
+					mc:      mc,
+				})
+			} else {
+				groups[gi].allIdxs = append(groups[gi].allIdxs, rIdx)
+				if isBetterVersion(g.newerEval[seedIdx][rIdx], g.newerEval[seedIdx][groups[gi].repIdx]) {
+					groups[gi].repIdx = rIdx
+				}
+			}
+		}
+		return groups
 	}
 
 	// Helper to commit a single-deployment coordinated solution S.
@@ -634,6 +1313,9 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 				}
 				pk := PkgKey{Ecosystem: info.eco, Package: pkg}
 				curVer := info.dep.Packages[pk]
+				var paidNonStandalone []int
+				var g *depEcoGraph
+				var seedIdx int
 				for _, relRec := range s.ReleaseList[pk] {
 					if relRec.Yanked || relRec.Version.Compare(curVer) <= 0 {
 						continue
@@ -645,15 +1327,52 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 					if ev.closedCount == 0 {
 						continue
 					}
-					sol, ok, _ := findCoordinatedSet(info, pkg, relRec, 0)
-					if !ok || sol.netScore <= 0 {
-						continue
+					if standaloneValid(info, pkg, relRec) {
+						if ev.netScore <= 0 {
+							continue
+						}
+						ups := map[string]*ReleaseRecord{pkg: relRec}
+						sol := &coordSolution{
+							depID:       info.depID,
+							eco:         info.eco,
+							upgrades:    ups,
+							cost:        0,
+							netScore:    ev.netScore,
+							todayNetW:   ev.todayNetW,
+							closedCount: ev.closedCount,
+							key:         makeSolKey(info.depID, info.eco, ups),
+						}
+						if bestFree == nil ||
+							sol.netScore > bestFree.netScore ||
+							(sol.netScore == bestFree.netScore && sol.todayNetW > bestFree.todayNetW) ||
+							(sol.netScore == bestFree.netScore && sol.todayNetW == bestFree.todayNetW && sol.key < bestFree.key) {
+							bestFree = sol
+						}
+					} else {
+						if g == nil {
+							g = getGraph(info)
+							seedIdx = g.pkgIdx[pkg]
+						}
+						for j, cand := range g.newer[seedIdx] {
+							if cand.Version.Canonical == relRec.Version.Canonical {
+								paidNonStandalone = append(paidNonStandalone, j)
+								break
+							}
+						}
 					}
-					if bestFree == nil ||
-						sol.netScore > bestFree.netScore ||
-						(sol.netScore == bestFree.netScore && sol.todayNetW > bestFree.todayNetW) ||
-						(sol.netScore == bestFree.netScore && sol.todayNetW == bestFree.todayNetW && sol.key < bestFree.key) {
-						bestFree = sol
+				}
+				if len(paidNonStandalone) > 0 {
+					for _, grp := range groupNonStandaloneSeeds(g, seedIdx, paidNonStandalone) {
+						sol, _ := solveCoordinatedExact(g, seedIdx, grp.repIdx, 0, true)
+						if sol == nil || sol.netScore <= 0 {
+							continue
+						}
+						if bestFree == nil ||
+							sol.netScore > bestFree.netScore ||
+							(sol.netScore == bestFree.netScore && sol.todayNetW > bestFree.todayNetW) ||
+							(sol.netScore == bestFree.netScore && sol.todayNetW == bestFree.todayNetW && sol.key < bestFree.key) {
+							bestFree = sol
+						}
 					}
 				}
 			}
@@ -748,6 +1467,39 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 			return string(b)
 		}
 
+		addCoordBundleSol := func(info *depEcoInfo, sol *coordSolution) {
+			cbk := makeCoordBundleKey(info.eco, sol.upgrades)
+			acc := coordBundles[cbk]
+			if acc == nil {
+				acc = &coordBundleAccum{
+					cost:    int64(sol.cost),
+					seenDep: make(map[string]bool),
+				}
+				coordBundles[cbk] = acc
+			}
+			if !acc.seenDep[info.depID] {
+				acc.seenDep[info.depID] = true
+				acc.sols = append(acc.sols, sol)
+				acc.score += sol.netScore
+				acc.todayW += sol.todayNetW
+				acc.closed += sol.closedCount
+				if sol.netScore > 0 {
+					acc.hasPos = true
+				}
+			}
+		}
+
+		type pendingCoordAlt struct {
+			info    *depEcoInfo
+			g       *depEcoGraph
+			seedIdx int
+			repIdx  int
+			allIdxs []int
+			sol     *coordSolution
+		}
+		var pendingAlts []pendingCoordAlt
+		repCoordKeys := make(map[sharedSlotKey]bool)
+
 		for _, info := range depEcoList {
 			for _, pkg := range info.openPkgs {
 				dp := depPkgKey{depID: info.depID, eco: info.eco, pkg: pkg}
@@ -758,6 +1510,7 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 				curVer := info.dep.Packages[pk]
 
 				var bestStandaloneSol *coordSolution
+				var nonStandaloneCanon []string
 
 				for _, relRec := range s.ReleaseList[pk] {
 					if relRec.Yanked || relRec.Version.Compare(curVer) <= 0 {
@@ -805,28 +1558,38 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 							}
 						}
 					} else {
-						// Needs companion upgrades: solve exact minimal-slot coordinated set within remSlots!
-						sol, ok := findMinSlotCoordinated(info, pkg, relRec, remSlots, true)
-						if ok && sol.cost > 0 {
+						nonStandaloneCanon = append(nonStandaloneCanon, relRec.Version.Canonical)
+					}
+				}
+
+				if len(nonStandaloneCanon) > 0 {
+					g := getGraph(info)
+					seedIdx := g.pkgIdx[pkg]
+					canonWanted := make(map[string]bool, len(nonStandaloneCanon))
+					for _, c := range nonStandaloneCanon {
+						canonWanted[c] = true
+					}
+					var seedIdxs []int
+					for j, rr := range g.newer[seedIdx] {
+						if canonWanted[rr.Version.Canonical] {
+							seedIdxs = append(seedIdxs, j)
+						}
+					}
+					for _, grp := range groupNonStandaloneSeeds(g, seedIdx, seedIdxs) {
+						_, sol := solveCoordinatedExact(g, seedIdx, grp.repIdx, remSlots, true)
+						if sol != nil && sol.cost > 0 {
 							if info.eco != EcoPlain && sol.netScore >= 0 {
-								cbk := makeCoordBundleKey(info.eco, sol.upgrades)
-								acc := coordBundles[cbk]
-								if acc == nil {
-									acc = &coordBundleAccum{
-										cost:    int64(sol.cost),
-										seenDep: make(map[string]bool),
-									}
-									coordBundles[cbk] = acc
-								}
-								if !acc.seenDep[info.depID] {
-									acc.seenDep[info.depID] = true
-									acc.sols = append(acc.sols, sol)
-									acc.score += sol.netScore
-									acc.todayW += sol.todayNetW
-									acc.closed += sol.closedCount
-									if sol.netScore > 0 {
-										acc.hasPos = true
-									}
+								addCoordBundleSol(info, sol)
+								repCoordKeys[sharedSlotKey{eco: info.eco, pkg: pkg, canon: g.newer[seedIdx][grp.repIdx].Version.Canonical}] = true
+								if len(depEcoList) > 1 && len(grp.allIdxs) > 1 {
+									pendingAlts = append(pendingAlts, pendingCoordAlt{
+										info:    info,
+										g:       g,
+										seedIdx: seedIdx,
+										repIdx:  grp.repIdx,
+										allIdxs: grp.allIdxs,
+										sol:     sol,
+									})
 								}
 							} else if sol.netScore > 0 {
 								mc := moveChoice{
@@ -862,6 +1625,43 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 						hasBest = true
 					}
 				}
+			}
+		}
+
+		// Register equivalent alt seed versions for multi-deployment non-plain shared-slot bundling
+		// whenever another deployment selected that canonical version as its representative.
+		for _, pa := range pendingAlts {
+			repEv := pa.g.newerEval[pa.seedIdx][pa.repIdx]
+			seedPkg := pa.g.pkgs[pa.seedIdx]
+			for _, altIdx := range pa.allIdxs {
+				if altIdx == pa.repIdx {
+					continue
+				}
+				altRel := pa.g.newer[pa.seedIdx][altIdx]
+				if !repCoordKeys[sharedSlotKey{eco: pa.info.eco, pkg: seedPkg, canon: altRel.Version.Canonical}] {
+					continue
+				}
+				altEv := pa.g.newerEval[pa.seedIdx][altIdx]
+				altScore := pa.sol.netScore - repEv.netScore + altEv.netScore
+				if altScore < 0 {
+					continue
+				}
+				altUps := make(map[string]*ReleaseRecord, len(pa.sol.upgrades))
+				for k, v := range pa.sol.upgrades {
+					altUps[k] = v
+				}
+				altUps[seedPkg] = altRel
+				altSol := &coordSolution{
+					depID:       pa.sol.depID,
+					eco:         pa.sol.eco,
+					upgrades:    altUps,
+					cost:        pa.sol.cost,
+					netScore:    altScore,
+					todayNetW:   pa.sol.todayNetW - repEv.todayNetW + altEv.todayNetW,
+					closedCount: pa.sol.closedCount - repEv.closedCount + altEv.closedCount,
+					key:         makeSolKey(pa.sol.depID, pa.sol.eco, altUps),
+				}
+				addCoordBundleSol(pa.info, altSol)
 			}
 		}
 
@@ -943,6 +1743,30 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 		var bestNewSlot *coordSolution
 		var bestZeroSlot *coordSolution
 
+		considerZero := func(sol *coordSolution) {
+			if sol == nil {
+				return
+			}
+			if bestZeroSlot == nil ||
+				sol.netScore > bestZeroSlot.netScore ||
+				(sol.netScore == bestZeroSlot.netScore && len(sol.upgrades) < len(bestZeroSlot.upgrades)) ||
+				(sol.netScore == bestZeroSlot.netScore && len(sol.upgrades) == len(bestZeroSlot.upgrades) && sol.key < bestZeroSlot.key) {
+				bestZeroSlot = sol
+			}
+		}
+		considerPaid := func(sol *coordSolution) {
+			if sol == nil {
+				return
+			}
+			if bestNewSlot == nil ||
+				sol.netScore > bestNewSlot.netScore ||
+				(sol.netScore == bestNewSlot.netScore && sol.cost < bestNewSlot.cost) ||
+				(sol.netScore == bestNewSlot.netScore && sol.cost == bestNewSlot.cost && len(sol.upgrades) < len(bestNewSlot.upgrades)) ||
+				(sol.netScore == bestNewSlot.netScore && sol.cost == bestNewSlot.cost && len(sol.upgrades) == len(bestNewSlot.upgrades) && sol.key < bestNewSlot.key) {
+				bestNewSlot = sol
+			}
+		}
+
 		for _, info := range depEcoList {
 			for _, pkg := range info.openPkgs {
 				dp := depPkgKey{depID: info.depID, eco: info.eco, pkg: pkg}
@@ -951,6 +1775,7 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 				}
 				pk := PkgKey{Ecosystem: info.eco, Package: pkg}
 				curVer := info.dep.Packages[pk]
+				var nonStandaloneCanon []string
 				for _, relRec := range s.ReleaseList[pk] {
 					if relRec.Yanked || relRec.Version.Compare(curVer) <= 0 {
 						continue
@@ -959,25 +1784,51 @@ func (s *State) computePlan(day Day, slots int) []Upgrade {
 					if ev.closedCount == 0 {
 						continue
 					}
-					sol, ok := findMinSlotCoordinated(info, pkg, relRec, remSlots, false)
-					if !ok {
-						continue
-					}
-					if sol.cost == 0 {
-						if bestZeroSlot == nil ||
-							sol.netScore > bestZeroSlot.netScore ||
-							(sol.netScore == bestZeroSlot.netScore && len(sol.upgrades) < len(bestZeroSlot.upgrades)) ||
-							(sol.netScore == bestZeroSlot.netScore && len(sol.upgrades) == len(bestZeroSlot.upgrades) && sol.key < bestZeroSlot.key) {
-							bestZeroSlot = sol
+					if standaloneValid(info, pkg, relRec) {
+						cost := 1
+						if info.eco != EcoPlain && paidSlots[sharedSlotKey{eco: info.eco, pkg: pkg, canon: relRec.Version.Canonical}] {
+							cost = 0
+						}
+						if cost > remSlots {
+							continue
+						}
+						ups := map[string]*ReleaseRecord{pkg: relRec}
+						sol := &coordSolution{
+							depID:       info.depID,
+							eco:         info.eco,
+							upgrades:    ups,
+							cost:        cost,
+							netScore:    ev.netScore,
+							todayNetW:   ev.todayNetW,
+							closedCount: ev.closedCount,
+							key:         makeSolKey(info.depID, info.eco, ups),
+						}
+						if cost == 0 {
+							considerZero(sol)
+						} else {
+							considerPaid(sol)
 						}
 					} else {
-						if bestNewSlot == nil ||
-							sol.netScore > bestNewSlot.netScore ||
-							(sol.netScore == bestNewSlot.netScore && sol.cost < bestNewSlot.cost) ||
-							(sol.netScore == bestNewSlot.netScore && sol.cost == bestNewSlot.cost && len(sol.upgrades) < len(bestNewSlot.upgrades)) ||
-							(sol.netScore == bestNewSlot.netScore && sol.cost == bestNewSlot.cost && len(sol.upgrades) == len(bestNewSlot.upgrades) && sol.key < bestNewSlot.key) {
-							bestNewSlot = sol
+						nonStandaloneCanon = append(nonStandaloneCanon, relRec.Version.Canonical)
+					}
+				}
+				if len(nonStandaloneCanon) > 0 {
+					g := getGraph(info)
+					seedIdx := g.pkgIdx[pkg]
+					canonWanted := make(map[string]bool, len(nonStandaloneCanon))
+					for _, c := range nonStandaloneCanon {
+						canonWanted[c] = true
+					}
+					var seedIdxs []int
+					for j, rr := range g.newer[seedIdx] {
+						if canonWanted[rr.Version.Canonical] {
+							seedIdxs = append(seedIdxs, j)
 						}
+					}
+					for _, grp := range groupNonStandaloneSeeds(g, seedIdx, seedIdxs) {
+						zSol, pSol := solveCoordinatedExact(g, seedIdx, grp.repIdx, remSlots, false)
+						considerZero(zSol)
+						considerPaid(pSol)
 					}
 				}
 			}

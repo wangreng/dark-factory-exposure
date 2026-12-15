@@ -3,8 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"sort"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -884,4 +886,324 @@ func TestStage3Concurrency50InFlightWithAsOf(t *testing.T) {
 	if maxLat > time.Second {
 		t.Fatalf("concurrency latency exceeded 1s: %v", maxLat)
 	}
+}
+
+// TestStage3Coordinated11PkgManyAlternativesUnder1s reproduces the exact 11-package HTTP scenario
+// from Reviewer's rejection #1 (probe-planner-many-313.py) with a strict 1-second HTTP client timeout.
+func TestStage3Coordinated11PkgManyAlternativesUnder1s(t *testing.T) {
+	setup := func(t *testing.T) *testEnv {
+		env := newTestEnv(t)
+		resetBody := `{
+			"teams": [{"team_id": "t", "token": "t"}],
+			"deployments": [{"deployment_id": "d", "team_id": "t", "criticality": 1, "windows": [0]}],
+			"feed_token": "f",
+			"scanner_token": "s",
+			"ops_token": "o"
+		}`
+		resp, b := env.req("POST", "/_test/reset", "", "", resetBody)
+		env.mustStatus(resp, b, http.StatusNoContent)
+
+		for i := 0; i < 10; i++ {
+			for _, v := range []string{"1.0.0", "2.0.0", "3.0.0", "4.0.0"} {
+				body := fmt.Sprintf(`{"package":"p%d","version":"%s","day":0,"requires":[]}`, i, v)
+				resp, b = env.req("POST", "/releases", "f", fmt.Sprintf("p%d-%s", i, v), body)
+				env.mustStatus(resp, b, http.StatusCreated)
+			}
+		}
+		resp, b = env.req("POST", "/releases", "f", "app-1.0.0", `{"package":"app","version":"1.0.0","day":0,"requires":[]}`)
+		env.mustStatus(resp, b, http.StatusCreated)
+
+		var reqs []string
+		for j := 0; j < 10; j++ {
+			reqs = append(reqs, fmt.Sprintf(`{"package":"p%d","range":{"introduced":"2.0.0","fixed":null}}`, j))
+		}
+		reqJSON := "[" + strings.Join(reqs, ",") + "]"
+		for i := 2; i <= 11; i++ {
+			body := fmt.Sprintf(`{"package":"app","version":"%d.0.0","day":0,"requires":%s}`, i, reqJSON)
+			resp, b = env.req("POST", "/releases", "f", fmt.Sprintf("app-%d.0.0", i), body)
+			env.mustStatus(resp, b, http.StatusCreated)
+		}
+
+		pkgs := []string{`{"package":"app","version":"1.0.0"}`}
+		for i := 0; i < 10; i++ {
+			pkgs = append(pkgs, fmt.Sprintf(`{"package":"p%d","version":"1.0.0"}`, i))
+		}
+		scanBody := `{"day":0,"packages":[` + strings.Join(pkgs, ",") + `]}`
+		resp, b = env.req("POST", "/deployments/d/scans", "s", "scan", scanBody)
+		env.mustStatus(resp, b, http.StatusOK)
+
+		resp, b = env.req("POST", "/advisories", "f", "adv",
+			`{"advisory_id":"A","package":"app","ranges":[{"introduced":null,"fixed":"2.0.0"}],"severity":90,"likelihood":0,"day":0}`)
+		env.mustStatus(resp, b, http.StatusCreated)
+		return env
+	}
+
+	// Case 1: slots=11 with strict 1-second HTTP client timeout -> 201 with all 11 upgrades well under 1s.
+	env11 := setup(t)
+	client := &http.Client{Timeout: time.Second}
+	httpReq, err := http.NewRequest("POST", env11.ts.URL+"/plans", strings.NewReader(`{"day":0,"slots":11}`))
+	if err != nil {
+		t.Fatalf("new request: %v", err)
+	}
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Authorization", "Bearer o")
+	httpReq.Header.Set("Idempotency-Key", "plan-11")
+	start := time.Now()
+	resp, err := client.Do(httpReq)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatalf("POST /plans (slots=11) failed/timed out after %v: %v", elapsed, err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201, got %d: %s", resp.StatusCode, string(b))
+	}
+	t.Logf("11-package many-alternatives POST /plans (slots=11) completed in %v", elapsed)
+	if elapsed >= time.Second {
+		t.Fatalf("POST /plans exceeded 1s limit: %v", elapsed)
+	}
+	var out struct {
+		Plan struct {
+			Upgrades []Upgrade `json:"upgrades"`
+		} `json:"plan"`
+	}
+	if err := json.Unmarshal(b, &out); err != nil {
+		t.Fatalf("unmarshal plan: %v", err)
+	}
+	if len(out.Plan.Upgrades) != 11 {
+		t.Fatalf("expected 11 upgrades, got %d: %+v", len(out.Plan.Upgrades), out.Plan.Upgrades)
+	}
+	gotPkgs := make(map[string]string, 11)
+	for _, u := range out.Plan.Upgrades {
+		gotPkgs[u.Package] = u.Version
+	}
+	if gotPkgs["app"] == "" || gotPkgs["app"] == "1.0.0" {
+		t.Fatalf("expected app upgraded >= 2.0.0, got %+v", gotPkgs)
+	}
+	for i := 0; i < 10; i++ {
+		v := gotPkgs[fmt.Sprintf("p%d", i)]
+		if v != "2.0.0" && v != "3.0.0" && v != "4.0.0" {
+			t.Fatalf("expected p%d upgraded >= 2.0.0, got %q", i, v)
+		}
+	}
+
+	// Verify export -> import re-validates the Stage 3 plan cleanly.
+	resp, expBody := env11.req("GET", "/_test/export", "", "", "")
+	env11.mustStatus(resp, expBody, http.StatusOK)
+	envImp := newTestEnv(t)
+	resp, impBody := envImp.req("POST", "/_test/import", "", "", string(expBody))
+	envImp.mustStatus(resp, impBody, http.StatusNoContent)
+
+	// Case 2: slots=10 -> cannot fit 11-package set, must return empty plan cleanly under 1s.
+	env10 := setup(t)
+	httpReq10, _ := http.NewRequest("POST", env10.ts.URL+"/plans", strings.NewReader(`{"day":0,"slots":10}`))
+	httpReq10.Header.Set("Content-Type", "application/json")
+	httpReq10.Header.Set("Authorization", "Bearer o")
+	httpReq10.Header.Set("Idempotency-Key", "plan-10")
+	start10 := time.Now()
+	resp10, err := client.Do(httpReq10)
+	elapsed10 := time.Since(start10)
+	if err != nil {
+		t.Fatalf("POST /plans (slots=10) failed after %v: %v", elapsed10, err)
+	}
+	b10, _ := io.ReadAll(resp10.Body)
+	resp10.Body.Close()
+	if resp10.StatusCode != http.StatusCreated {
+		t.Fatalf("expected 201 for slots=10, got %d: %s", resp10.StatusCode, string(b10))
+	}
+	var out10 struct {
+		Plan struct {
+			Upgrades []Upgrade `json:"upgrades"`
+		} `json:"plan"`
+	}
+	if err := json.Unmarshal(b10, &out10); err != nil {
+		t.Fatalf("unmarshal plan10: %v", err)
+	}
+	if len(out10.Plan.Upgrades) != 0 {
+		t.Fatalf("expected 0 upgrades with 10 slots, got %+v", out10.Plan.Upgrades)
+	}
+}
+
+// TestStage3CoordinatedMultiComponentAndCoupledExactness verifies exactness (no node-cap truncation)
+// and sub-second speed on both:
+//  1. 10 independent non-equivalent branching subcomponents (3^10 = 59,049 combinations), and
+//  2. A coupled 12-package hub diamond where the first branch hits a dead end and backtracking
+//     must find the unique valid coordinated set.
+func TestStage3CoordinatedMultiComponentAndCoupledExactness(t *testing.T) {
+	// Subtest 1: 10 independent branching components (3^10 combinations).
+	// app@2.0.0 requires p0..p9 >= 2.0.0.
+	// Each p_i has 3 non-equivalent versions:
+	//   - p_i@2.0.0 requires q_i >= 2.0.0 (2 slots total, clean)
+	//   - p_i@3.0.0 requires r_i >= 2.0.0 (2 slots total, clean)
+	//   - p_i@4.0.0 requires nothing (1 slot total), EXCEPT for i < 5, p_i@4.0.0 has a sev-100 advisory!
+	// With slots=20, optimal exact solution upgrades app + p0..p4 via 2-slot clean branch + p5..p9 via 1-slot 4.0.0 = 16 slots!
+	t.Run("multi_component_3_to_10", func(t *testing.T) {
+		env := newTestEnv(t)
+		resp, b := env.req("POST", "/_test/reset", "", "", `{
+			"teams": [{"team_id": "t", "token": "t"}],
+			"deployments": [{"deployment_id": "d", "team_id": "t", "criticality": 5, "windows": [0]}],
+			"feed_token": "f", "scanner_token": "s", "ops_token": "o"
+		}`)
+		env.mustStatus(resp, b, http.StatusNoContent)
+
+		var scanPkgs []string
+		var appReqs []string
+		resp, b = env.req("POST", "/releases", "f", "app1", `{"package":"app","version":"1.0.0","day":0}`)
+		env.mustStatus(resp, b, http.StatusCreated)
+		scanPkgs = append(scanPkgs, `{"package":"app","version":"1.0.0"}`)
+
+		for i := 0; i < 10; i++ {
+			appReqs = append(appReqs, fmt.Sprintf(`{"package":"p%d","range":{"introduced":"2.0.0","fixed":null}}`, i))
+			for _, prefix := range []string{"q", "r"} {
+				for _, v := range []string{"1.0.0", "2.0.0"} {
+					resp, b = env.req("POST", "/releases", "f", fmt.Sprintf("%s%d-%s", prefix, i, v),
+						fmt.Sprintf(`{"package":"%s%d","version":"%s","day":0}`, prefix, i, v))
+					env.mustStatus(resp, b, http.StatusCreated)
+				}
+				scanPkgs = append(scanPkgs, fmt.Sprintf(`{"package":"%s%d","version":"1.0.0"}`, prefix, i))
+			}
+			resp, b = env.req("POST", "/releases", "f", fmt.Sprintf("p%d-1", i), fmt.Sprintf(`{"package":"p%d","version":"1.0.0","day":0}`, i))
+			env.mustStatus(resp, b, http.StatusCreated)
+			resp, b = env.req("POST", "/releases", "f", fmt.Sprintf("p%d-2", i),
+				fmt.Sprintf(`{"package":"p%d","version":"2.0.0","day":0,"requires":[{"package":"q%d","range":{"introduced":"2.0.0","fixed":null}}]}`, i, i))
+			env.mustStatus(resp, b, http.StatusCreated)
+			resp, b = env.req("POST", "/releases", "f", fmt.Sprintf("p%d-3", i),
+				fmt.Sprintf(`{"package":"p%d","version":"3.0.0","day":0,"requires":[{"package":"r%d","range":{"introduced":"2.0.0","fixed":null}}]}`, i, i))
+			env.mustStatus(resp, b, http.StatusCreated)
+			resp, b = env.req("POST", "/releases", "f", fmt.Sprintf("p%d-4", i), fmt.Sprintf(`{"package":"p%d","version":"4.0.0","day":0}`, i))
+			env.mustStatus(resp, b, http.StatusCreated)
+			scanPkgs = append(scanPkgs, fmt.Sprintf(`{"package":"p%d","version":"1.0.0"}`, i))
+
+			if i < 5 {
+				resp, b = env.req("POST", "/advisories", "f", fmt.Sprintf("adv-p%d", i),
+					fmt.Sprintf(`{"advisory_id":"POISON-%d","package":"p%d","ranges":[{"introduced":"4.0.0","fixed":null}],"severity":100,"likelihood":1000,"day":0}`, i, i))
+				env.mustStatus(resp, b, http.StatusCreated)
+			}
+		}
+		resp, b = env.req("POST", "/releases", "f", "app2",
+			`{"package":"app","version":"2.0.0","day":0,"requires":[`+strings.Join(appReqs, ",")+`]}`)
+		env.mustStatus(resp, b, http.StatusCreated)
+		resp, b = env.req("POST", "/deployments/d/scans", "s", "sc", `{"day":0,"packages":[`+strings.Join(scanPkgs, ",")+`]}`)
+		env.mustStatus(resp, b, http.StatusOK)
+		resp, b = env.req("POST", "/advisories", "f", "adv-app",
+			`{"advisory_id":"APP-ADV","package":"app","ranges":[{"introduced":null,"fixed":"2.0.0"}],"severity":90,"likelihood":500,"day":0}`)
+		env.mustStatus(resp, b, http.StatusCreated)
+
+		start := time.Now()
+		resp, b = env.req("POST", "/plans", "o", "pl-mc", `{"day":0,"slots":20}`)
+		elapsed := time.Since(start)
+		env.mustStatus(resp, b, http.StatusCreated)
+		t.Logf("10-component 3^10 exact coordinated plan completed in %v", elapsed)
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("multi-component plan too slow: %v", elapsed)
+		}
+		var out struct {
+			Plan struct {
+				Upgrades []Upgrade `json:"upgrades"`
+			} `json:"plan"`
+		}
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		got := make(map[string]string)
+		for _, u := range out.Plan.Upgrades {
+			got[u.Package] = u.Version
+		}
+		if len(got) != 16 {
+			t.Fatalf("expected exact optimal 16-slot set (app + 5*2 clean + 5*1 clean), got %d: %v", len(got), got)
+		}
+		for i := 0; i < 5; i++ {
+			if got[fmt.Sprintf("p%d", i)] == "4.0.0" {
+				t.Fatalf("p%d picked poisoned 4.0.0 instead of clean 2-slot branch", i)
+			}
+		}
+		for i := 5; i < 10; i++ {
+			if got[fmt.Sprintf("p%d", i)] != "4.0.0" {
+				t.Fatalf("p%d should pick 1-slot clean 4.0.0, got %q", i, got[fmt.Sprintf("p%d", i)])
+			}
+		}
+	})
+
+	// Subtest 2: Coupled 12-package hub diamond where branch 1 (hub@2.0.0) hits a multi-hop dead end
+	// and exact backtracking must find the unique valid coordinated set (hub@3.0.0, p0..p9@3.0.0, app@2.0.0).
+	t.Run("coupled_hub_diamond_exact_backtrack", func(t *testing.T) {
+		env := newTestEnv(t)
+		resp, b := env.req("POST", "/_test/reset", "", "", `{
+			"teams": [{"team_id": "t", "token": "t"}],
+			"deployments": [{"deployment_id": "d", "team_id": "t", "criticality": 5, "windows": [0]}],
+			"feed_token": "f", "scanner_token": "s", "ops_token": "o"
+		}`)
+		env.mustStatus(resp, b, http.StatusNoContent)
+
+		rels := []string{
+			`{"package":"app","version":"1.0.0","day":0}`,
+			`{"package":"hub","version":"1.0.0","day":0}`,
+			`{"package":"mid","version":"1.0.0","day":0}`,
+			`{"package":"mid","version":"2.0.0","day":0,"requires":[{"package":"leaf","range":{"introduced":"2.0.0","fixed":null}}]}`,
+			`{"package":"leaf","version":"1.0.0","day":0}`,
+			`{"package":"hub","version":"2.0.0","day":0,"requires":[{"package":"mid","range":{"introduced":"2.0.0","fixed":null}}]}`,
+			`{"package":"hub","version":"3.0.0","day":0}`,
+		}
+		for i, r := range rels {
+			resp, b = env.req("POST", "/releases", "f", fmt.Sprintf("hr-%d", i), r)
+			env.mustStatus(resp, b, http.StatusCreated)
+		}
+		var appReqs []string
+		scanPkgs := []string{
+			`{"package":"app","version":"1.0.0"}`,
+			`{"package":"hub","version":"1.0.0"}`,
+			`{"package":"mid","version":"1.0.0"}`,
+			`{"package":"leaf","version":"1.0.0"}`,
+		}
+		for i := 0; i < 10; i++ {
+			appReqs = append(appReqs, fmt.Sprintf(`{"package":"p%d","range":{"introduced":"2.0.0","fixed":null}}`, i))
+			resp, b = env.req("POST", "/releases", "f", fmt.Sprintf("hp%d-1", i), fmt.Sprintf(`{"package":"p%d","version":"1.0.0","day":0}`, i))
+			env.mustStatus(resp, b, http.StatusCreated)
+			resp, b = env.req("POST", "/releases", "f", fmt.Sprintf("hp%d-2", i),
+				fmt.Sprintf(`{"package":"p%d","version":"2.0.0","day":0,"requires":[{"package":"hub","range":{"introduced":"2.0.0","fixed":"3.0.0"}}]}`, i))
+			env.mustStatus(resp, b, http.StatusCreated)
+			resp, b = env.req("POST", "/releases", "f", fmt.Sprintf("hp%d-3", i),
+				fmt.Sprintf(`{"package":"p%d","version":"3.0.0","day":0,"requires":[{"package":"hub","range":{"introduced":"3.0.0","fixed":null}}]}`, i))
+			env.mustStatus(resp, b, http.StatusCreated)
+			scanPkgs = append(scanPkgs, fmt.Sprintf(`{"package":"p%d","version":"1.0.0"}`, i))
+		}
+		resp, b = env.req("POST", "/releases", "f", "happ-2",
+			`{"package":"app","version":"2.0.0","day":0,"requires":[`+strings.Join(appReqs, ",")+`]}`)
+		env.mustStatus(resp, b, http.StatusCreated)
+		resp, b = env.req("POST", "/deployments/d/scans", "s", "hsc", `{"day":0,"packages":[`+strings.Join(scanPkgs, ",")+`]}`)
+		env.mustStatus(resp, b, http.StatusOK)
+		resp, b = env.req("POST", "/advisories", "f", "hadv",
+			`{"advisory_id":"HADV","package":"app","ranges":[{"introduced":null,"fixed":"2.0.0"}],"severity":90,"likelihood":0,"day":0}`)
+		env.mustStatus(resp, b, http.StatusCreated)
+
+		start := time.Now()
+		resp, b = env.req("POST", "/plans", "o", "hplan-12", `{"day":0,"slots":12}`)
+		elapsed := time.Since(start)
+		env.mustStatus(resp, b, http.StatusCreated)
+		t.Logf("coupled 12-pkg hub diamond exact backtrack completed in %v", elapsed)
+		if elapsed > 500*time.Millisecond {
+			t.Fatalf("coupled diamond too slow: %v", elapsed)
+		}
+		var out struct {
+			Plan struct {
+				Upgrades []Upgrade `json:"upgrades"`
+			} `json:"plan"`
+		}
+		if err := json.Unmarshal(b, &out); err != nil {
+			t.Fatalf("unmarshal: %v", err)
+		}
+		got := make(map[string]string)
+		for _, u := range out.Plan.Upgrades {
+			got[u.Package] = u.Version
+		}
+		if len(got) != 12 || got["app"] != "2.0.0" || got["hub"] != "3.0.0" {
+			t.Fatalf("expected 12 upgrades with hub=3.0.0, got %d: %v", len(got), got)
+		}
+		for i := 0; i < 10; i++ {
+			if got[fmt.Sprintf("p%d", i)] != "3.0.0" {
+				t.Fatalf("expected p%d=3.0.0, got %q", i, got[fmt.Sprintf("p%d", i)])
+			}
+		}
+	})
 }
